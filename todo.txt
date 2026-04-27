@@ -1,0 +1,10 @@
+1- the taskbar/system trau UI is not showing any usage just a green box, it should show like the time and date for example.
+2- things to be shown:
+ - CPU usage percentage
+ - Memory usage in GB
+ - GPU usage percentage (if applicable)
+ - GPU memory usage in GB
+ - Network bandwidth usage in Mbps in real-time (upload and download)
+3- the UI should be responsive and update in real-time without significant lag.
+4- the UI should be visually appealing and easy to read, with clear icons and color coding
+5- the UI should be designed to work well with both light and dark themes in Windows/Macos.
