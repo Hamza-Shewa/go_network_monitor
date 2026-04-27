@@ -60,7 +60,7 @@ func (a *App) Run(ctx context.Context) error {
 }
 
 func (a *App) onReady() {
-	systray.SetIcon(iconBytes())
+	systray.SetIcon(drawSpeedIcon(0, 0))
 	systray.SetTitle("usage_monitor")
 	systray.SetTooltip("usage_monitor - waiting for telemetry")
 
@@ -139,8 +139,8 @@ func (a *App) refreshUI(state apptelemetry.State) {
 		a.packetLossItem.SetTitle(fmt.Sprintf("LOSS: %.1f%%", state.PacketLossPercent))
 	}
 
-	// update icon to reflect current state
-	systray.SetIcon(iconBytesForState(state))
+	// update icon to render speed directly into tray area
+	systray.SetIcon(drawSpeedIcon(state.NetworkInBytesPerSec, state.NetworkOutBytesPerSec))
 }
 
 func (a *App) refreshPausedUI() {

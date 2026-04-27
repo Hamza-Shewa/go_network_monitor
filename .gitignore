@@ -1,0 +1,2 @@
+# Ignore the built executable for the usage monitor
+dist/*.exe

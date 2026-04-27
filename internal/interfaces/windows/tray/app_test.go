@@ -20,13 +20,13 @@ func TestNewInitializesBuffers(t *testing.T) {
 }
 
 func TestIconBytesNotEmpty(t *testing.T) {
-	if len(iconBytes()) == 0 {
+	if len(drawSpeedIcon(10*1024, 20*1024*1024)) == 0 {
 		t.Fatal("expected icon bytes")
 	}
 }
 
 func TestIconBytesLookLikeICO(t *testing.T) {
-	icon := iconBytes()
+	icon := drawSpeedIcon(10*1024, 20*1024*1024)
 	if len(icon) < 6 {
 		t.Fatalf("icon length = %d, want ICO header", len(icon))
 	}
