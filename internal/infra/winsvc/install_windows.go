@@ -77,29 +77,27 @@ func Install() (err error) {
 	}
 	defer manager.Disconnect()
 
+	putBack := func() error { return nil }
 	service, err := manager.OpenService(Name)
 	switch {
 	case err == nil:
 		defer service.Close()
-		if err := stop(service); err != nil {
-			return err
-		}
 		// A failed update must not leave recording off.
 		existing := service
 		defer func() {
-			if err == nil {
-				return
-			}
-			if startErr := existing.Start(); startErr != nil && !errors.Is(startErr, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-				err = fmt.Errorf("%w (and the old version did not start again: %v)", err, startErr)
+			if err != nil {
+				err = goBack(existing, putBack, err)
 			}
 		}()
+		if err := stop(service); err != nil {
+			return err
+		}
 	case !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST):
 		return fmt.Errorf("open service: %w", err)
 	}
 	target := filepath.Join(folder, programFile)
 	if !strings.EqualFold(source, target) {
-		if err := replaceProgram(source, target); err != nil {
+		if putBack, err = replaceProgram(source, target); err != nil {
 			return err
 		}
 	}
@@ -139,7 +137,45 @@ func Install() (err error) {
 		return fmt.Errorf("set restart rules: %w", err)
 	}
 
-	if err := service.Start(); err != nil {
+	if err := start(service); err != nil {
+		return err
+	}
+	return deleteRetired(target) // the new version works
+}
+
+// controller is the part of mgr.Service that starts and stops.
+type controller interface {
+	Query() (svc.Status, error)
+	Control(svc.Cmd) (svc.Status, error)
+	Start(args ...string) error
+}
+
+// goBack starts the version from before a failed update and returns the failure,
+// together with whatever goes wrong now.
+func goBack(service controller, putBack func() error, failure error) error {
+	// The new version may be starting still, and the old one may be stopping
+	// still. Neither may hold up the rest.
+	stopErr := stop(service)
+	err := putBack()
+	if err == nil {
+		err = start(service)
+	}
+	if err != nil {
+		return fmt.Errorf("%w (and the version from before is not running: %v)", failure, errors.Join(stopErr, err))
+	}
+	return failure
+}
+
+func start(service controller) error {
+	err := service.Start()
+	if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		// The restart rules were faster, perhaps with the program from before.
+		if err := stop(service); err != nil {
+			return err
+		}
+		err = service.Start()
+	}
+	if err != nil {
 		return fmt.Errorf("start service: %w", err)
 	}
 	return waitFor(service, svc.Running)
@@ -189,10 +225,10 @@ func Uninstall(deleteHistory bool) error {
 	return removeProgram(folder)
 }
 
-// retire moves a program out of the way and deletes it. Windows does not delete a
-// program that runs, but lets it be renamed; such a file goes at the next
-// restart. It gets a name of its own, so that the deletion cannot hit a newer
-// version installed in the meantime. putBack undoes the move.
+// retire moves a program out of the way, for deleteRetired to delete. Windows does
+// not delete a program that runs, but lets it be renamed. It gets a name of its
+// own, so that a deletion at the next restart cannot hit a newer version
+// installed in the meantime. putBack undoes the move.
 func retire(program string) (putBack func() error, err error) {
 	aside := fmt.Sprintf("%s.old-%d", program, time.Now().UnixNano())
 	if err := os.Rename(program, aside); err != nil {
@@ -204,23 +240,34 @@ func retire(program string) (putBack func() error, err error) {
 	return func() error { return os.Rename(aside, program) }, nil
 }
 
-// replaceProgram puts a copy of source at target, also while target runs.
-func replaceProgram(source, target string) error {
+// replaceProgram puts a copy of source at target, also while target runs. The
+// old version is kept until deleteRetired, and putBack returns to it.
+func replaceProgram(source, target string) (putBack func() error, err error) {
+	nothing := func() error { return nil }
 	fresh := target + ".new"
 	if err := copyFile(source, fresh); err != nil {
-		return err
+		return nothing, err
 	}
-	putBack, err := retire(target)
+	_, missing := os.Stat(target)
+	restore, err := retire(target)
 	if err == nil {
 		if err = os.Rename(fresh, target); err != nil {
-			err = errors.Join(fmt.Errorf("replace %s: %w", target, err), putBack())
+			err = errors.Join(fmt.Errorf("replace %s: %w", target, err), restore())
 		}
 	}
 	if err != nil {
 		os.Remove(fresh)
-		return err
+		return nothing, err
 	}
-	return deleteRetired(target)
+	if missing != nil {
+		return nothing, nil // the new version is better than none
+	}
+	return func() error {
+		if _, err := retire(target); err != nil { // the new version may still run
+			return err
+		}
+		return restore()
+	}, nil
 }
 
 // deleteRetired deletes old versions, now or at the next restart.
@@ -270,7 +317,7 @@ func removeProgram(folder string) error {
 	return nil
 }
 
-func stop(service *mgr.Service) error {
+func stop(service controller) error {
 	status, err := service.Query()
 	if err != nil {
 		return fmt.Errorf("read service state: %w", err)
@@ -286,7 +333,7 @@ func stop(service *mgr.Service) error {
 	return waitFor(service, svc.Stopped)
 }
 
-func waitFor(service *mgr.Service, want svc.State) error {
+func waitFor(service controller, want svc.State) error {
 	for deadline := time.Now().Add(stopTimeout); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 		status, err := service.Query()
 		if err != nil {

@@ -194,25 +194,119 @@ func TestCommandLineIsQuoted(t *testing.T) {
 	}
 }
 
+func content(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
 func TestReplaceProgram(t *testing.T) {
 	dir := t.TempDir()
 	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
 	os.WriteFile(source, []byte("version 2"), 0o644)
 	os.WriteFile(target, []byte("version 1 is longer"), 0o644)
-	if err := replaceProgram(source, target); err != nil {
+	putBack, err := replaceProgram(source, target)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, _ := os.ReadFile(target); string(data) != "version 2" {
-		t.Fatalf("target = %q", data)
+	if got := content(t, target); got != "version 2" {
+		t.Fatalf("target = %q", got)
 	}
-	if err := replaceProgram(filepath.Join(dir, "missing"), target); err == nil {
+	if err := putBack(); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, target); got != "version 1 is longer" {
+		t.Fatalf("after going back, target = %q", got)
+	}
+	if _, err := replaceProgram(filepath.Join(dir, "missing"), target); err == nil {
 		t.Fatal("copying a missing file succeeded")
 	}
-	if data, _ := os.ReadFile(target); string(data) != "version 2" {
-		t.Fatalf("a failed copy changed the target to %q", data)
+	if got := content(t, target); got != "version 1 is longer" {
+		t.Fatalf("a failed copy changed the target to %q", got)
+	}
+	if err := deleteRetired(target); err != nil {
+		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
 		t.Fatalf("left files behind: %v", entries)
+	}
+}
+
+// fakeService runs the program file at its path, as Windows would.
+type fakeService struct {
+	program string
+	broken  string // a version that ends right after starting
+	// faster is a version that the restart rules start before we do.
+	faster  string
+	state   svc.State
+	running string
+}
+
+func (f *fakeService) Query() (svc.Status, error) { return svc.Status{State: f.state}, nil }
+
+func (f *fakeService) Control(svc.Cmd) (svc.Status, error) {
+	f.state, f.running = svc.Stopped, ""
+	return svc.Status{State: f.state}, nil
+}
+
+func (f *fakeService) Start(...string) error {
+	if f.faster != "" {
+		f.state, f.running, f.faster = svc.Running, f.faster, ""
+	}
+	if f.state != svc.Stopped {
+		return windows.ERROR_SERVICE_ALREADY_RUNNING
+	}
+	version, err := os.ReadFile(f.program)
+	if err != nil {
+		return err
+	}
+	if string(version) != f.broken {
+		f.state, f.running = svc.Running, string(version)
+	}
+	return nil
+}
+
+func TestAFailedUpdateGoesBackToTheOldVersion(t *testing.T) {
+	dir := t.TempDir()
+	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
+	os.WriteFile(source, []byte("version 2"), 0o644)
+	os.WriteFile(target, []byte("version 1"), 0o644)
+	service := &fakeService{program: target, broken: "version 2", state: svc.Stopped}
+
+	putBack, err := replaceProgram(source, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := start(service)
+	if failure == nil {
+		t.Fatal("a version that ends right away counts as started")
+	}
+	if err := goBack(service, putBack, failure); err == nil || err.Error() != failure.Error() {
+		t.Fatalf("err = %v, want only the first failure: %v", err, failure)
+	}
+	if service.running != "version 1" {
+		t.Fatalf("running %q, want version 1", service.running)
+	}
+
+	// Going back can fail too, and must say so.
+	err = goBack(service, func() error { return errors.New("file is gone") }, failure)
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "file is gone") {
+		t.Fatalf("err = %v, want both failures", err)
+	}
+}
+
+func TestStartReplacesWhatTheRestartRulesStarted(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "app.exe")
+	os.WriteFile(target, []byte("version 2"), 0o644)
+	service := &fakeService{program: target, state: svc.Stopped, faster: "version 1"}
+	if err := start(service); err != nil {
+		t.Fatal(err)
+	}
+	if service.running != "version 2" {
+		t.Fatalf("running %q, want version 2", service.running)
 	}
 }
 
@@ -253,11 +347,18 @@ func TestReplaceProgramThatRuns(t *testing.T) {
 	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
 	os.WriteFile(source, []byte("version 2"), 0o644)
 	startCopy(t, target)
-	if err := replaceProgram(source, target); err != nil {
+	putBack, err := replaceProgram(source, target)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, _ := os.ReadFile(target); string(data) != "version 2" {
-		t.Fatalf("target holds %d bytes, want the new version", len(data))
+	if got := content(t, target); got != "version 2" {
+		t.Fatalf("target holds %d bytes, want the new version", len(got))
+	}
+	if err := putBack(); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, target); len(got) < 1000 {
+		t.Fatalf("after going back, target = %q", got)
 	}
 }
 
@@ -304,5 +405,21 @@ func TestDataIsWhereOnlyAdministratorsCreateFolders(t *testing.T) {
 	}
 	if !strings.HasPrefix(data, programFiles+`\`) {
 		t.Fatalf("data folder %s is not in %s", data, programFiles)
+	}
+}
+
+func TestGoingBackToNothingKeepsTheNewVersion(t *testing.T) {
+	dir := t.TempDir()
+	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
+	os.WriteFile(source, []byte("version 2"), 0o644)
+	putBack, err := replaceProgram(source, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := putBack(); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, target); got != "version 2" {
+		t.Fatalf("target = %q", got)
 	}
 }
