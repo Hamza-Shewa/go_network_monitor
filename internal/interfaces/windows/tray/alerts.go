@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 
 	"usage_monitor/internal/protocol"
 )
@@ -24,8 +23,9 @@ func (a *App) watchAlerts(ctx context.Context) {
 
 	seen := alertPosition{}
 	for {
-		alerts, err := a.newAlerts(ctx, &seen)
-		seen.interrupted = err != nil
+		// The window explains why the service does not answer. Nothing is lost: the
+		// next round asks from the same position.
+		alerts, _ := a.newAlerts(ctx, &seen)
 		if title, text, ok := alertMessage(alerts); ok {
 			a.icon.ShowMessage(title, text)
 		}
@@ -43,27 +43,28 @@ type alertPosition struct {
 	last int64
 	// started is false until the alerts from before the tray were skipped.
 	started bool
-	// interrupted means that the service did not answer the last time.
-	interrupted bool
 }
 
 // newAlerts returns the alerts since the last call.
 func (a *App) newAlerts(ctx context.Context, seen *alertPosition) ([]protocol.Alert, error) {
-	if !seen.started || seen.interrupted {
-		newest, err := a.options.Alerts(ctx, 0, 1)
-		if err != nil {
-			return nil, err
-		}
-		var id int64
-		if len(newest) > 0 {
-			id = newest[0].ID
-		}
-		// A lower ID than before means a new history, where IDs start over.
-		if !seen.started {
-			seen.last, seen.started = id, true
-		} else if id < seen.last {
-			seen.last = 0
-		}
+	// The newest alert is asked for every time, because the service may replace a
+	// damaged history between two rounds. IDs then start over.
+	newest, err := a.options.Alerts(ctx, 0, 1)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	if len(newest) > 0 {
+		id = newest[0].ID
+	}
+	switch {
+	case !seen.started:
+		seen.last, seen.started = id, true
+	case id < seen.last:
+		seen.last = 0
+	}
+	if id == seen.last {
+		return nil, nil
 	}
 	alerts, err := a.options.Alerts(ctx, seen.last, alertLimit)
 	if err == nil && len(alerts) > 0 {
@@ -83,28 +84,16 @@ func alertMessage(alerts []protocol.Alert) (title, text string, ok bool) {
 	case 0:
 		return "", "", false
 	case 1:
-		return "First network use", printable(loud[0].Name) + "\n" + printable(loud[0].Path), true
+		return "First network use", loud[0].Name + "\n" + loud[0].Path, true
 	}
 
 	var names []string
 	for _, app := range loud[:min(len(loud), namesShown)] {
-		names = append(names, printable(app.Name))
+		names = append(names, app.Name)
 	}
 	text = strings.Join(names, ", ")
 	if more := len(loud) - namesShown; more > 0 {
 		text += fmt.Sprintf(" and %d more", more)
 	}
 	return fmt.Sprintf("First network use by %d apps", len(loud)), text, true
-}
-
-// printable drops characters that could disguise a name. A program chooses its
-// own name, and for example a right-to-left mark can make "exe.txt" out of
-// "txt.exe".
-func printable(text string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, text)
 }

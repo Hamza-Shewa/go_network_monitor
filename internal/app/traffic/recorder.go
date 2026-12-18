@@ -376,6 +376,8 @@ type Status struct {
 	StartedAt time.Time
 	// Problem is empty when traffic is being recorded and saved.
 	Problem string
+	// NotRecording means that the problem is with the source, not with saving.
+	NotRecording bool
 	// LearningUntil is zero once learning is over.
 	LearningUntil time.Time
 }
@@ -383,7 +385,7 @@ type Status struct {
 func (r *Recorder) Status() Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	status := Status{StartedAt: r.startedAt, Problem: cmp.Or(r.sourceProblem, r.storeProblem, r.alertProblem)}
+	status := Status{StartedAt: r.startedAt, Problem: cmp.Or(r.sourceProblem, r.storeProblem, r.alertProblem), NotRecording: r.sourceProblem != ""}
 	if r.now().Before(r.learningUntil) {
 		status.LearningUntil = r.learningUntil
 	}

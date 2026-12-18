@@ -2,6 +2,7 @@
 package pipeapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	apptraffic "usage_monitor/internal/app/traffic"
 	"usage_monitor/internal/domain/traffic"
@@ -106,7 +109,7 @@ func (f answerFunc) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h handler) status(context.Context, url.Values) (any, error) {
 	s := h.queries.Status()
-	answer := protocol.Status{Version: protocol.Version, StartedAt: s.StartedAt.UnixMilli(), Problem: s.Problem}
+	answer := protocol.Status{Version: protocol.Version, StartedAt: s.StartedAt.UnixMilli(), Problem: s.Problem, NotRecording: s.NotRecording}
 	if !s.LearningUntil.IsZero() {
 		answer.LearningUntil = s.LearningUntil.UnixMilli()
 	}
@@ -216,7 +219,20 @@ func intParam(query url.Values, name string, missing int64) (int64, error) {
 }
 
 func toApp(a traffic.App) protocol.App {
-	return protocol.App{ID: string(a.ID), Name: a.Name, Path: a.Path}
+	path := printable(a.Path)
+	return protocol.App{ID: string(a.ID), Name: cmp.Or(printable(a.Name), path, "Unnamed program"), Path: path}
+}
+
+// printable drops characters that cannot be seen, because they could disguise a
+// name. A program chooses its own name, and for example a right-to-left mark can
+// make "exe.txt" out of "txt.exe".
+func printable(text string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, text))
 }
 
 func toUsage(usage []traffic.Usage) []protocol.AppUsage {

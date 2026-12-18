@@ -129,3 +129,18 @@ func TestInternalErrorsStayPrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestNamesCannotBeDisguised(t *testing.T) {
+	// Shown as it is, this name reads "invoiceexe.pdf".
+	sneaky := traffic.App{ID: "c:\\invoice\u202efdp.exe", Name: "invoice\u202efdp\n", Path: "C:\\invoice\u202efdp.exe"}
+	got := toApp(sneaky)
+	if got.Name != "invoicefdp" || got.Path != `C:\invoicefdp.exe` {
+		t.Errorf("shown as %q, %q", got.Name, got.Path)
+	}
+	if got.ID != string(sneaky.ID) {
+		t.Errorf("ID changed to %q, so its traffic would not be found", got.ID)
+	}
+	if got := toApp(traffic.App{Name: "\u200b \u202e", Path: `C:\x.exe`}); got.Name != `C:\x.exe` {
+		t.Errorf("an invisible name is shown as %q, want the path", got.Name)
+	}
+}

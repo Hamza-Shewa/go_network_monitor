@@ -122,19 +122,11 @@ func TestAlertsCreatedWhileTheServiceStartsAfterTheTray(t *testing.T) {
 	})
 }
 
-func TestAlertNamesCannotBeDisguised(t *testing.T) {
-	sneaky := alert(1, "invoice\u202efdp\n\x00")
-	_, text, _ := alertMessage([]protocol.Alert{sneaky})
-	if strings.ContainsAny(text, "\u202e\x00") || strings.Count(text, "\n") != 1 {
-		t.Fatalf("text = %q", text)
-	}
-}
-
 func TestMenuOffersWhatFitsTheService(t *testing.T) {
 	tests := map[ServiceState]struct{ has, hasNot string }{
 		ServiceNotInstalled: {"Install background service...", "Remove background service..."},
 		ServiceStopped:      {"Repair background service...", "Install background service..."},
-		ServiceRunning:      {"Remove background service...", "Install background service..."},
+		ServiceRunning:      {"Repair background service...", "Install background service..."},
 		ServiceUnknown:      {"Quit", "background service"},
 	}
 	for state, want := range tests {
@@ -156,4 +148,18 @@ func TestMenuOpensTheWindow(t *testing.T) {
 	if opened != "graph" {
 		t.Fatalf("opened %q", opened)
 	}
+}
+
+func TestAlertsContinueWhenHistoryIsReplacedBetweenTwoChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		feed := &alertFeed{alerts: []protocol.Alert{alert(50, "Old")}}
+		icon := runWithAlerts(t, feed)
+		time.Sleep(6 * time.Second)
+		// The service replaces a damaged history faster than the tray asks.
+		feed.alerts = []protocol.Alert{alert(1, "Tool")}
+		time.Sleep(12 * time.Second)
+		if want := "First network use: Tool\nC:\\Tool.exe"; len(icon.messages) != 1 || icon.messages[0] != want {
+			t.Fatalf("messages = %q, want one: %q", icon.messages, want)
+		}
+	})
 }

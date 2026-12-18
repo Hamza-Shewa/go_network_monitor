@@ -289,6 +289,9 @@ func TestFailedSaveIsReportedAndRetriedWithoutLoss(t *testing.T) {
 		if problem := f.Status().Problem; !strings.Contains(problem, "disk full") {
 			t.Fatalf("problem = %q, want the store error", problem)
 		}
+		if f.Status().NotRecording {
+			t.Error("a full disk is reported as missing traffic")
+		}
 		if got := f.usage(mail).Received; got != 110 {
 			t.Fatalf("usage while failing = %d, want 110", got)
 		}
@@ -367,6 +370,9 @@ func TestTracingRestartsAfterFailure(t *testing.T) {
 		synctest.Wait()
 		if problem := f.Status().Problem; !strings.Contains(problem, "access denied") {
 			t.Fatalf("problem = %q, want the tracing error", problem)
+		}
+		if !f.Status().NotRecording {
+			t.Error("missing traffic is not reported as such")
 		}
 		time.Sleep(firstRetry + time.Second)
 		if f.source.runs != 2 {

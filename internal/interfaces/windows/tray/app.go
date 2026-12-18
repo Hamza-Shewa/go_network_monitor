@@ -209,7 +209,9 @@ func (a *App) menu() []shell.MenuItem {
 			shell.MenuItem{Title: "Repair background service...", Click: a.options.InstallService},
 			shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
 	case ServiceRunning:
-		items = append(items, shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
+		items = append(items,
+			shell.MenuItem{Title: "Repair background service...", Click: a.options.InstallService},
+			shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
 	}
 	return append(items,
 		shell.MenuItem{Title: "Quit", Click: func() { a.quit() }},

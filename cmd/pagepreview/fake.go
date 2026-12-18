@@ -138,6 +138,7 @@ func (f *fakeService) status() protocol.Status {
 	switch f.state {
 	case stateProblem:
 		status.Problem = "Another program is using Windows network tracing. Close other network monitors, then restart the service."
+		status.NotRecording = true
 	case stateLearning, stateEmpty:
 		status.LearningUntil = f.now().Add(5*24*time.Hour + 3*time.Hour).UnixMilli()
 	}

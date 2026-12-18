@@ -21,8 +21,11 @@ const (
 type Status struct {
 	Version   int   `json:"version"`
 	StartedAt int64 `json:"startedAt"`
-	// Problem says why traffic is not being recorded. Empty when all is well.
+	// Problem says what goes wrong. Empty when all is well.
 	Problem string `json:"problem,omitempty"`
+	// NotRecording means that traffic itself is not seen, so that live numbers
+	// are wrong too. Otherwise the problem is with saving.
+	NotRecording bool `json:"notRecording,omitempty"`
 	// LearningUntil is when new apps start to raise pop-ups. 0 once that time
 	// has passed.
 	LearningUntil int64 `json:"learningUntil,omitempty"`
