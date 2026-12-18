@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"slices"
@@ -22,10 +23,17 @@ type memoryStore struct {
 	minutes   map[time.Time]usageByApp
 	alerts    []traffic.Alert
 	fail      error
+	failRead  error
+	delay     time.Duration // of each Record
 	prunes    int
 }
 
 func (s *memoryStore) Record(ctx context.Context, minute time.Time, usage []traffic.Usage) error {
+	s.mu.Lock()
+	delay := s.delay
+	s.mu.Unlock()
+	time.Sleep(delay)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := cmpErr(ctx.Err(), s.fail); err != nil {
@@ -38,6 +46,18 @@ func (s *memoryStore) Record(ctx context.Context, minute time.Time, usage []traf
 		s.minutes[minute].add(u.App, u.Bytes)
 	}
 	return nil
+}
+
+func (s *memoryStore) total() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total uint64
+	for _, usage := range s.minutes {
+		for _, u := range usage {
+			total += u.Total()
+		}
+	}
+	return total
 }
 
 func cmpErr(errs ...error) error { return errors.Join(errs...) }
@@ -82,6 +102,9 @@ func (s *memoryStore) UsageByApp(_ context.Context, from, to time.Time) ([]traff
 func (s *memoryStore) Series(_ context.Context, from, to time.Time, step time.Duration, app traffic.AppID) ([]traffic.Point, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failRead != nil {
+		return nil, s.failRead
+	}
 	var points []traffic.Point
 	for start := from; start.Before(to); start = start.Add(step) {
 		point := traffic.Point{Start: start}
@@ -405,3 +428,137 @@ func TestRepeatedFailuresDoNotFloodTheLog(t *testing.T) {
 		t.Fatalf("%d log lines for two lasting problems:\n%.400s", lines, logged.String())
 	}
 }
+
+func TestStuckTracingDoesNotKeepDataFromBeingSaved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memoryStore{installed: time.Now(), minutes: map[time.Time]usageByApp{}}
+		release := make(chan struct{})
+		source := sourceFunc(func(_ context.Context, handle func(traffic.Flow)) error {
+			handle(traffic.Flow{ProcessID: 10, Bytes: traffic.Bytes{Received: 5}})
+			<-release // ignores ctx
+			return nil
+		})
+		r, err := NewRecorder(t.Context(), source, namesFunc(testNames), store, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx) }()
+		time.Sleep(1500 * time.Millisecond)
+		cancel()
+		synctest.Wait()
+		if got := store.total(); got != 5 {
+			t.Errorf("%d bytes saved right after the stop, want 5: Windows may not wait long", got)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Minute):
+			t.Error("Run waits for tracing forever")
+		}
+		close(release)
+		synctest.Wait()
+	})
+}
+
+func TestStoppingSavesMinutesAheadOfASetBackClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		back := time.Duration(0)
+		store := &memoryStore{installed: time.Now(), minutes: map[time.Time]usageByApp{}}
+		source := &fakeSource{flows: make(chan traffic.Flow), fail: make(chan error)}
+		r, err := NewRecorder(t.Context(), source, namesFunc(testNames), store, func() time.Time { return time.Now().Add(-back) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx) }()
+		source.flows <- traffic.Flow{ProcessID: 10, Bytes: traffic.Bytes{Received: 5}}
+		synctest.Wait()
+		back = time.Hour
+		cancel()
+		if err := <-done; err != nil || store.total() != 5 {
+			t.Fatalf("saved %d bytes, %v; want 5", store.total(), err)
+		}
+	})
+}
+
+func TestSlowSavingDoesNotStopTheLiveGraph(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := start(t, time.Hour, browser)
+		f.store.mu.Lock()
+		f.store.delay = 30 * time.Second
+		f.store.mu.Unlock()
+		f.send(10, 1, 1)
+		time.Sleep(80 * time.Second) // the save at 60 s is still running
+		if points, _ := f.Live(time.Time{}); len(points) < 79 {
+			t.Errorf("%d live points after 80 s", len(points))
+		}
+		f.store.mu.Lock()
+		f.store.delay = 0
+		f.store.mu.Unlock()
+		f.stop()
+	})
+}
+
+func TestDamagedHistoryEndsTheRecorder(t *testing.T) {
+	damaged := fmt.Errorf("read page 7: %w", ErrDamaged)
+	ended := func(t *testing.T, f *fixture) {
+		t.Helper()
+		time.Sleep(2 * time.Minute)
+		if err := f.stop(); !errors.Is(err, ErrDamaged) {
+			t.Errorf("Run = %v, want ErrDamaged", err)
+		}
+	}
+	t.Run("while saving", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := start(t, time.Hour, browser)
+			f.send(10, 1, 1)
+			f.store.setFail(damaged)
+			ended(t, f)
+		})
+	})
+	t.Run("while reading", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := start(t, time.Hour)
+			f.store.mu.Lock()
+			f.store.failRead = damaged
+			f.store.mu.Unlock()
+			if _, err := f.Series(t.Context(), time.Now(), time.Now().Add(time.Hour), time.Minute, ""); err == nil {
+				t.Error("no error")
+			}
+			ended(t, f)
+		})
+	})
+}
+
+func TestAlertUsesTheNameFoundInTheMeantime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app := browser
+		store := &memoryStore{installed: time.Now().Add(-time.Hour), minutes: map[time.Time]usageByApp{}}
+		source := &fakeSource{flows: make(chan traffic.Flow), fail: make(chan error)}
+		r, err := NewRecorder(t.Context(), source, namesFunc(func(uint32) traffic.App { return app }), store, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx) }()
+		source.flows <- traffic.Flow{ProcessID: 10, Bytes: traffic.Bytes{Received: 5}}
+		synctest.Wait()
+		app.Name = "Browser"
+		time.Sleep(1500 * time.Millisecond)
+		if alerts, _ := store.Alerts(ctx, 0, 1); len(alerts) != 1 || alerts[0].App.Name != "Browser" {
+			t.Errorf("alerts = %+v, want the name Browser", alerts)
+		}
+		cancel()
+		<-done
+	})
+}
+
+type sourceFunc func(context.Context, func(traffic.Flow)) error
+
+func (f sourceFunc) Run(ctx context.Context, handle func(traffic.Flow)) error { return f(ctx, handle) }

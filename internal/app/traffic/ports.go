@@ -4,10 +4,15 @@ package traffic
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"usage_monitor/internal/domain/traffic"
 )
+
+// ErrDamaged is returned by a Store that can no longer read its own data. Trying
+// again does not help.
+var ErrDamaged = errors.New("history database is damaged")
 
 // FlowSource delivers the network transfers of every process.
 type FlowSource interface {

@@ -18,11 +18,16 @@ const (
 	// pop-up, so that everything already in use does not raise one.
 	LearningPeriod = 10 * time.Minute
 
-	livePoints      = 300 // five minutes, one per second
-	pruneInterval   = time.Hour
-	shutdownTimeout = 5 * time.Second
-	firstRetry      = 5 * time.Second
-	longestRetry    = time.Minute
+	livePoints    = 300 // five minutes, one per second
+	pruneInterval = time.Hour
+	// firstPrune leaves Windows time to correct a wrong clock after a start. One
+	// that is years ahead would make all history look old.
+	firstPrune  = 10 * time.Minute
+	saveTimeout = 5 * time.Second // of the last save
+	// sourceTimeout is how long stopping waits for the source.
+	sourceTimeout = 6 * time.Second
+	firstRetry    = 5 * time.Second
+	longestRetry  = time.Minute
 	// maxPendingMinutes limits memory when history cannot be saved for long.
 	maxPendingMinutes = 24 * 60
 )
@@ -37,6 +42,7 @@ type Recorder struct {
 
 	startedAt     time.Time
 	learningUntil time.Time
+	damaged       chan error // holds the first ErrDamaged from the store
 
 	// saving keeps a query from running while traffic is on its way from
 	// pending to the store, when it would be counted twice or not at all.
@@ -49,10 +55,16 @@ type Recorder struct {
 	points        []traffic.Point
 	lastSecond    []traffic.Usage
 	known         map[traffic.AppID]bool
-	firstSeen     []traffic.Alert // waiting to be saved
+	firstSeen     []firstUse // waiting to be saved
 	sourceProblem string
 	storeProblem  string
 	alertProblem  string
+}
+
+// firstUse is an alert and the process that raised it.
+type firstUse struct {
+	traffic.Alert
+	processID uint32
 }
 
 type usageByApp map[traffic.AppID]traffic.Usage
@@ -91,6 +103,7 @@ func NewRecorder(ctx context.Context, source FlowSource, names ProcessNames, sto
 		now:           now,
 		startedAt:     now(),
 		learningUntil: installed.Add(LearningPeriod),
+		damaged:       make(chan error, 1),
 		second:        usageByApp{},
 		pending:       map[time.Time]usageByApp{},
 		// Unidentified traffic is not an app to warn about.
@@ -102,37 +115,87 @@ func NewRecorder(ctx context.Context, source FlowSource, names ProcessNames, sto
 	return r, nil
 }
 
-// Run records until ctx is cancelled, then saves what is left.
+// Run records until ctx is cancelled, then saves what is left. It ends early, with
+// ErrDamaged, when the store is damaged.
 func (r *Recorder) Run(ctx context.Context) error {
-	var reading sync.WaitGroup
-	reading.Go(func() { r.readSource(ctx) })
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reading, saving := make(chan struct{}), make(chan struct{})
+	go func() { defer close(reading); r.readSource(ctx) }()
+	go func() { defer close(saving); r.keepSaving(ctx) }()
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var lastPrune time.Time
-	for ctx.Err() == nil {
+	var damage error
+	for damage == nil && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
+		case damage = <-r.damaged:
 		case <-ticker.C:
-			now := r.now()
-			r.closeSecond(now)
+			r.closeSecond(r.now())
+		}
+	}
+	cancel()
+	<-saving
+
+	// Save before waiting for the source. Windows ends a program that takes long
+	// to stop while the PC shuts down.
+	if damage == nil {
+		_ = r.saveEverything(ctx) // what fails stays pending for the second try
+	}
+	select {
+	case <-reading:
+	case <-time.After(sourceTimeout):
+		log.Printf("tracing did not stop within %s", sourceTimeout)
+	}
+	if damage != nil {
+		return damage
+	}
+	return r.saveEverything(ctx)
+}
+
+// saveEverything works although ctx is already cancelled.
+func (r *Recorder) saveEverything(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	r.saveAlerts(ctx)
+	// Minutes can lie ahead of now when the clock was set back.
+	endOfTime := time.Unix(1<<40, 0)
+	return r.save(ctx, endOfTime)
+}
+
+// keepSaving has its own goroutine so that a slow disk does not stop the live
+// graph.
+func (r *Recorder) keepSaving(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	prune := time.NewTimer(firstPrune)
+	defer prune.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 			r.saveAlerts(ctx)
-			r.save(ctx, now.Truncate(time.Minute))
-			if now.Sub(lastPrune) >= pruneInterval {
-				lastPrune = now
-				if err := r.store.Prune(ctx, now); err != nil && ctx.Err() == nil {
-					log.Printf("delete old history: %v", err)
-				}
+			_ = r.save(ctx, r.now().Truncate(time.Minute)) // reported by Status
+		case <-prune.C:
+			prune.Reset(pruneInterval)
+			if err := r.watch(r.store.Prune(ctx, r.now())); err != nil && ctx.Err() == nil {
+				log.Printf("delete old history: %v", err)
 			}
 		}
 	}
+}
 
-	reading.Wait()
-	// ctx is already cancelled, but the last minute still has to be saved.
-	final, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-	defer cancel()
-	r.saveAlerts(final)
-	return r.save(final, r.now().Add(time.Minute))
+// watch makes Run end when err means that the store is damaged.
+func (r *Recorder) watch(err error) error {
+	if errors.Is(err, ErrDamaged) {
+		select {
+		case r.damaged <- err:
+		default:
+		}
+	}
+	return err
 }
 
 // readSource restarts tracing when it fails, waiting longer each time.
@@ -182,7 +245,7 @@ func (r *Recorder) handle(flow traffic.Flow) {
 
 	if !r.known[app.ID] {
 		r.known[app.ID] = true
-		r.firstSeen = append(r.firstSeen, traffic.Alert{App: app, At: now, Silent: now.Before(r.learningUntil)})
+		r.firstSeen = append(r.firstSeen, firstUse{traffic.Alert{App: app, At: now, Silent: now.Before(r.learningUntil)}, flow.ProcessID})
 	}
 }
 
@@ -209,8 +272,12 @@ func (r *Recorder) saveAlerts(ctx context.Context) {
 	r.firstSeen = nil
 	r.mu.Unlock()
 
-	for i, alert := range waiting {
-		if _, err := r.store.AddAlert(ctx, alert); err != nil {
+	for i, first := range waiting {
+		// The app's friendly name may have been found since.
+		if app := r.names.App(first.processID); app.ID == first.App.ID {
+			first.App = app
+		}
+		if _, err := r.store.AddAlert(ctx, first.Alert); r.watch(err) != nil {
 			if ctx.Err() == nil {
 				r.setProblem(&r.alertProblem, fmt.Sprintf("Alerts are not being saved: %v", err))
 			}
@@ -264,7 +331,7 @@ func (r *Recorder) saveMinute(ctx context.Context, minute time.Time) error {
 	delete(r.pending, minute)
 	r.mu.Unlock()
 
-	err := r.store.Record(ctx, minute, usage.sorted())
+	err := r.watch(r.store.Record(ctx, minute, usage.sorted()))
 	if err != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -344,7 +411,7 @@ func (r *Recorder) UsageByApp(ctx context.Context, from, to time.Time) ([]traffi
 	defer r.saving.RUnlock()
 
 	stored, err := r.store.UsageByApp(ctx, from, to)
-	if err != nil {
+	if r.watch(err) != nil {
 		return nil, err
 	}
 	total := usageByApp{}
@@ -364,7 +431,7 @@ func (r *Recorder) Series(ctx context.Context, from, to time.Time, step time.Dur
 	defer r.saving.RUnlock()
 
 	points, err := r.store.Series(ctx, from, to, step, app)
-	if err != nil {
+	if r.watch(err) != nil {
 		return nil, err
 	}
 	r.eachPending(from, to, func(minute time.Time, usage traffic.Usage) {
@@ -391,5 +458,6 @@ func (r *Recorder) eachPending(from, to time.Time, visit func(minute time.Time, 
 
 // Alerts returns alerts with an ID above after, newest first.
 func (r *Recorder) Alerts(ctx context.Context, after int64, limit int) ([]traffic.Alert, error) {
-	return r.store.Alerts(ctx, after, limit)
+	alerts, err := r.store.Alerts(ctx, after, limit)
+	return alerts, r.watch(err)
 }

@@ -18,7 +18,7 @@ import (
 // ErrDamaged means the file is not a readable database. Open only reads the
 // start of the file, so damage further in shows up as ErrDamaged from the method
 // that meets it. The store never repairs or deletes the file.
-var ErrDamaged = errors.New("history database is damaged")
+var ErrDamaged = apptraffic.ErrDamaged
 
 // options are part of the connection string because most of them belong to a
 // connection, not to the file, and the pool opens connections whenever it likes.
