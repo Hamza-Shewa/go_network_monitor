@@ -1,284 +1,293 @@
+// Package tray shows live telemetry in the Windows notification area.
 package tray
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
+	"log"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/getlantern/systray"
-
 	apptelemetry "usage_monitor/internal/app/telemetry"
 	"usage_monitor/internal/domain/telemetry"
+	"usage_monitor/internal/interfaces/windows/shell"
+	"usage_monitor/internal/protocol"
 )
 
+// Collector runs the sampling loop until ctx is cancelled.
+type Collector interface {
+	Run(ctx context.Context, handle func(telemetry.MetricSample), report apptelemetry.ErrorReporter) error
+}
+
+// ServiceState says whether the background service can be asked.
+type ServiceState int
+
+const (
+	ServiceUnknown ServiceState = iota
+	ServiceNotInstalled
+	ServiceStopped
+	ServiceRunning
+)
+
+// Options connect the tray to the rest of the app. Every field is required.
+type Options struct {
+	// Alerts returns alerts with an ID above after, newest first.
+	Alerts func(ctx context.Context, after int64, limit int) ([]protocol.Alert, error)
+	// ServiceState is asked each time the menu opens.
+	ServiceState func() ServiceState
+	// OpenWindow shows the main window on a tab of package window.
+	OpenWindow func(tab string)
+	// InstallService and RemoveService ask for admin rights and return at once.
+	InstallService func()
+	RemoveService  func()
+}
+
+// icon is the part of shell.NotifyIcon the app draws on.
+type icon interface {
+	SetIcon(png []byte)
+	SetTooltip(text string)
+	ShowMessage(title, text string)
+	Run(ctx context.Context) error
+}
+
 type App struct {
-	aggregator     *apptelemetry.Aggregator
-	service        *apptelemetry.Service
-	updates        chan telemetry.MetricSample
-	lastState      apptelemetry.State
-	statusItem     *systray.MenuItem
-	cpuItem        *systray.MenuItem
-	memItem        *systray.MenuItem
-	netItem        *systray.MenuItem
-	gpuItem        *systray.MenuItem
-	latencyItem    *systray.MenuItem
-	packetLossItem *systray.MenuItem
-	pauseItem      *systray.MenuItem
-	resumeItem     *systray.MenuItem
-	quitItem       *systray.MenuItem
-	mu             sync.RWMutex
-	paused         bool
+	aggregator   *apptelemetry.Aggregator
+	collector    Collector
+	options      Options
+	icon         icon
+	lightTaskbar func() bool
+	now          func() time.Time
+	quit         context.CancelFunc
+
+	mu       sync.Mutex
+	paused   bool
+	shown    view
+	lastIcon iconKey
 }
 
-func New(service *apptelemetry.Service, aggregator *apptelemetry.Aggregator) *App {
-	return &App{
-		service:    service,
-		aggregator: aggregator,
-		updates:    make(chan telemetry.MetricSample, 4),
+// view is everything on screen, as text.
+type view struct {
+	tooltip string
+	lines   []string
+}
+
+type iconKey struct {
+	download, upload string
+	light            bool
+}
+
+func New(collector Collector, aggregator *apptelemetry.Aggregator, options Options) *App {
+	a := &App{
+		collector:    collector,
+		aggregator:   aggregator,
+		options:      options,
+		lightTaskbar: lightTaskbar,
+		now:          time.Now,
+		shown:        view{tooltip: "usage_monitor: waiting for data", lines: []string{"Status: waiting for data"}},
 	}
+	a.icon = shell.NewNotifyIcon(shell.Options{
+		Menu:           a.menu,
+		Activate:       func() { options.OpenWindow("graph") },
+		MessageClicked: func() { options.OpenWindow("alerts") },
+	})
+	return a
 }
 
+// Run shows the tray until ctx is cancelled or the user quits.
 func (a *App) Run(ctx context.Context) error {
-	go func() {
-		_ = a.service.Run(ctx, func(sample telemetry.MetricSample) {
-			select {
-			case a.updates <- sample:
-			default:
-			}
-		}, func(error) {})
-	}()
+	ctx, cancel := context.WithCancel(ctx)
+	a.quit = cancel
 
-	systray.Run(a.onReady, a.onExit)
-	return nil
+	var background sync.WaitGroup
+	// Deferred calls run last to first: cancel, then wait.
+	defer background.Wait()
+	defer cancel()
+
+	background.Go(func() { a.collect(ctx) })
+	background.Go(func() { a.refreshEverySecond(ctx) })
+	background.Go(func() { a.watchAlerts(ctx) })
+
+	return a.icon.Run(ctx)
 }
 
-func (a *App) onReady() {
-	systray.SetIcon(drawSpeedIcon(0, 0))
-	systray.SetTitle("usage_monitor")
-	systray.SetTooltip("usage_monitor - waiting for telemetry")
-
-	a.statusItem = systray.AddMenuItem("Status: waiting", "Current telemetry state")
-	a.cpuItem = systray.AddMenuItem("CPU: --%", "CPU usage percentage")
-	a.memItem = systray.AddMenuItem("MEM: --", "Memory usage")
-	a.netItem = systray.AddMenuItem("NET: --", "Network bandwidth (DL/UL)")
-	a.gpuItem = systray.AddMenuItem("GPU: --%", "GPU usage")
-	a.latencyItem = systray.AddMenuItem("LAT: --", "Latency probe")
-	a.packetLossItem = systray.AddMenuItem("LOSS: --%", "Packet loss")
-	a.pauseItem = systray.AddMenuItem("Pause updates", "Pause live telemetry display updates")
-	a.resumeItem = systray.AddMenuItem("Resume updates", "Resume live telemetry display updates")
-	a.quitItem = systray.AddMenuItem("Quit", "Exit usage_monitor")
-
-	go a.consumeUpdates()
-	go func() {
-		for range a.pauseItem.ClickedCh {
-			a.setPaused(true)
-			a.refreshPausedUI()
+func (a *App) collect(ctx context.Context) {
+	lastError := ""
+	err := a.collector.Run(ctx, func(sample telemetry.MetricSample) {
+		if lastError != "" {
+			log.Printf("collection works again")
+			lastError = ""
 		}
-	}()
-	go func() {
-		for range a.resumeItem.ClickedCh {
-			a.setPaused(false)
-			a.refreshPausedUI()
+		a.aggregator.Build(sample, a.now())
+		a.refresh()
+	}, func(err error) {
+		// The same failure repeats every poll; log it once.
+		if err.Error() != lastError {
+			log.Printf("collection failed: %v", err)
+			lastError = err.Error()
 		}
-	}()
-	go func() {
-		for range a.quitItem.ClickedCh {
-			systray.Quit()
-		}
-	}()
-}
-
-func (a *App) onExit() {}
-
-func (a *App) consumeUpdates() {
-	for sample := range a.updates {
-		if a.isPaused() {
-			continue
-		}
-		state := a.aggregator.Build(sample, time.Now())
-		a.lastState = state
-		a.refreshUI(state)
+		a.aggregator.Fail(err)
+		a.refresh()
+	})
+	if err != nil && ctx.Err() == nil {
+		log.Printf("collection stopped: %v", err)
+		a.aggregator.Fail(err)
+		a.refresh()
 	}
 }
 
-func (a *App) refreshUI(state apptelemetry.State) {
-	status := fmt.Sprintf("Status: %s", state.Status)
-	if len(state.Reasons) > 0 {
-		status = fmt.Sprintf("%s (%s)", status, strings.Join(state.Reasons, ", "))
+// refreshEverySecond notices when samples stop arriving.
+func (a *App) refreshEverySecond(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	a.refresh()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.refresh()
+		}
 	}
-	taskbarSummary := buildTaskbarSummary(state)
-	tooltipSummary := buildTooltipSummary(state)
-	systray.SetTitle(taskbarSummary)
-	systray.SetTooltip(tooltipSummary)
-	if a.statusItem != nil {
-		a.statusItem.SetTitle(status)
-	}
-	if a.cpuItem != nil {
-		a.cpuItem.SetTitle(fmt.Sprintf("CPU: %.0f%%", state.CPUPercent))
-	}
-	if a.memItem != nil {
-		a.memItem.SetTitle(fmt.Sprintf("MEM: %.1f/%.1f GB", bytesToGB(state.MemoryUsedBytes), bytesToGB(state.MemoryTotalBytes)))
-	}
-	if a.netItem != nil {
-		a.netItem.SetTitle(fmt.Sprintf("DL %.1fMbps | UL %.1fMbps", bytesToMbps(state.NetworkInBytesPerSec), bytesToMbps(state.NetworkOutBytesPerSec)))
-	}
-	if a.gpuItem != nil {
-		a.gpuItem.SetTitle(fmt.Sprintf("GPU: %.0f%%", state.GPUPercent))
-	}
-	if a.latencyItem != nil {
-		a.latencyItem.SetTitle(fmt.Sprintf("LAT: %s", state.Latency))
-	}
-	if a.packetLossItem != nil {
-		a.packetLossItem.SetTitle(fmt.Sprintf("LOSS: %.1f%%", state.PacketLossPercent))
-	}
-
-	// update icon to render speed directly into tray area
-	systray.SetIcon(drawSpeedIcon(state.NetworkInBytesPerSec, state.NetworkOutBytesPerSec))
 }
 
-func (a *App) refreshPausedUI() {
-	if a.isPaused() {
-		if a.statusItem != nil {
-			a.statusItem.SetTitle("Status: paused")
-		}
-		if a.cpuItem != nil {
-			a.cpuItem.SetTitle("Telemetry display paused")
-		}
-		systray.SetTooltip("usage_monitor - telemetry display paused")
+func (a *App) refresh() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.paused {
 		return
 	}
-	if a.statusItem != nil {
-		a.statusItem.SetTitle(fmt.Sprintf("Status: %s", a.lastState.Status))
+	state, ok := a.aggregator.Current(a.now())
+	next := a.shown
+	key := iconKey{download: "0", upload: "0", light: a.lightTaskbar()}
+	if ok {
+		next = describe(state)
+		key.download = formatSpeed(state.NetworkInBytesPerSec)
+		key.upload = formatSpeed(state.NetworkOutBytesPerSec)
+		if state.Status == apptelemetry.HealthDegraded {
+			// Old numbers must not look live.
+			key.download, key.upload = "--", "--"
+		}
 	}
-	a.refreshUI(a.lastState)
+	if key != a.lastIcon {
+		a.icon.SetIcon(drawSpeedIcon(key.download, key.upload, colorsFor(key.light)))
+		a.lastIcon = key
+	}
+	a.shown = next
+	a.icon.SetTooltip(next.tooltip)
+}
+
+func (a *App) menu() []shell.MenuItem {
+	service := a.options.ServiceState() // before the lock: it asks Windows
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	items := []shell.MenuItem{
+		{Title: "Open Usage Monitor", Click: func() { a.options.OpenWindow("graph") }},
+		{},
+	}
+	if a.paused {
+		items = append(items, shell.MenuItem{Title: "Display paused"})
+	}
+	for _, line := range a.shown.lines {
+		items = append(items, shell.MenuItem{Title: line})
+	}
+	toggle := shell.MenuItem{Title: "Pause display", Click: func() { a.setPaused(true) }}
+	if a.paused {
+		toggle = shell.MenuItem{Title: "Resume display", Click: func() { a.setPaused(false) }}
+	}
+	items = append(items, shell.MenuItem{}, toggle)
+	switch service {
+	case ServiceNotInstalled:
+		items = append(items, shell.MenuItem{Title: "Install background service...", Click: a.options.InstallService})
+	case ServiceStopped:
+		items = append(items,
+			shell.MenuItem{Title: "Background service: stopped"},
+			// Installing again repairs and starts it.
+			shell.MenuItem{Title: "Repair background service...", Click: a.options.InstallService},
+			shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
+	case ServiceRunning:
+		items = append(items,
+			shell.MenuItem{Title: "Repair background service...", Click: a.options.InstallService},
+			shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
+	}
+	return append(items,
+		shell.MenuItem{Title: "Quit", Click: func() { a.quit() }},
+	)
 }
 
 func (a *App) setPaused(paused bool) {
 	a.mu.Lock()
 	a.paused = paused
+	if paused {
+		a.icon.SetTooltip("usage_monitor: display paused")
+	}
 	a.mu.Unlock()
+	a.refresh()
 }
 
-func (a *App) isPaused() bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.paused
-}
-
-func iconBytes() []byte {
-	pngBytes := iconPNG()
-	var buf bytes.Buffer
-	buf.Write([]byte{0, 0, 1, 0, 1, 0})
-	buf.WriteByte(16)
-	buf.WriteByte(16)
-	buf.WriteByte(0)
-	buf.WriteByte(0)
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(pngBytes)))
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(22))
-	buf.Write(pngBytes)
-	return buf.Bytes()
-}
-
-func iconPNG() []byte {
-	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
-			img.Set(x, y, color.RGBA{R: 22, G: 163, B: 74, A: 255})
-		}
+func colorsFor(light bool) iconColors {
+	if light {
+		return lightTaskbarColors
 	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return darkTaskbarColors
 }
 
-func iconBytesForState(state apptelemetry.State) []byte {
-	// choose color by CPU usage
-	var col color.RGBA
-	switch {
-	case state.CPUPercent < 50:
-		col = color.RGBA{R: 22, G: 163, B: 74, A: 255} // green
-	case state.CPUPercent < 80:
-		col = color.RGBA{R: 255, G: 193, B: 7, A: 255} // yellow
-	default:
-		col = color.RGBA{R: 220, G: 53, B: 69, A: 255} // red
+func describe(state apptelemetry.State) view {
+	download, upload := formatMbps(state.NetworkInBytesPerSec), formatMbps(state.NetworkOutBytesPerSec)
+	memory := formatUsedOfTotal(state.MemoryUsedBytes, state.MemoryTotalBytes)
+	latency := "no reply"
+	if state.LatencyAvailable {
+		latency = fmt.Sprintf("%d ms", state.Latency.Round(time.Millisecond).Milliseconds())
 	}
 
-	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	// transparent background
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
-			img.Set(x, y, color.RGBA{R: 0, G: 0, B: 0, A: 0})
-		}
+	status := "Status: " + string(state.Status)
+	if len(state.Reasons) > 0 {
+		status += " (" + strings.Join(state.Reasons, ", ") + ")"
 	}
-	// draw filled circle
-	cx, cy, r := 8, 8, 6
-	rr := r * r
-	for y := cy - r; y <= cy+r; y++ {
-		for x := cx - r; x <= cx+r; x++ {
-			dx := x - cx
-			dy := y - cy
-			if dx*dx+dy*dy <= rr {
-				img.Set(x, y, col)
-			}
-		}
+	lines := []string{
+		status,
+		fmt.Sprintf("Download: %s", download),
+		fmt.Sprintf("Upload: %s", upload),
+		fmt.Sprintf("CPU: %.0f%%", state.CPUPercent),
+		"Memory: " + memory,
+	}
+	// Windows cuts the tooltip at 127 characters, so it stays short.
+	tooltip := []string{
+		fmt.Sprintf("Down %s, up %s", download, upload),
+		fmt.Sprintf("CPU %.0f%%, memory %s", state.CPUPercent, memory),
+	}
+	if state.GPUAvailable {
+		gpuMemory := formatUsedOfTotal(state.GPUMemoryUsedBytes, state.GPUMemoryTotalBytes)
+		lines = append(lines, fmt.Sprintf("GPU: %.0f%%", state.GPUPercent), "GPU memory: "+gpuMemory)
+		tooltip = append(tooltip, fmt.Sprintf("GPU %.0f%%, %s", state.GPUPercent, gpuMemory))
+	}
+	if state.ProbeAvailable {
+		lines = append(lines, "Latency: "+latency, fmt.Sprintf("Failed connections: %.0f%%", state.PacketLossPercent))
+	}
+	if state.Status == apptelemetry.HealthDegraded {
+		tooltip = append([]string{"Not updating: see menu"}, tooltip...)
 	}
 
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	pngBytes := buf.Bytes()
-
-	var out bytes.Buffer
-	out.Write([]byte{0, 0, 1, 0, 1, 0})
-	out.WriteByte(16)
-	out.WriteByte(16)
-	out.WriteByte(0)
-	out.WriteByte(0)
-	_ = binary.Write(&out, binary.LittleEndian, uint16(1))
-	_ = binary.Write(&out, binary.LittleEndian, uint16(32))
-	_ = binary.Write(&out, binary.LittleEndian, uint32(len(pngBytes)))
-	_ = binary.Write(&out, binary.LittleEndian, uint32(22))
-	out.Write(pngBytes)
-	return out.Bytes()
+	return view{tooltip: strings.Join(tooltip, "\n"), lines: lines}
 }
 
-func buildTaskbarSummary(state apptelemetry.State) string {
-	// Compact, single-line title suitable for Windows taskbar area
-	return fmt.Sprintf(
-		"CPU %.0f%% | MEM %.1fG | DL %.1fMbps | UL %.1fMbps",
-		state.CPUPercent,
-		bytesToGB(state.MemoryUsedBytes),
-		bytesToMbps(state.NetworkInBytesPerSec),
-		bytesToMbps(state.NetworkOutBytesPerSec),
-	)
+func formatMbps(bytesPerSec float64) string {
+	return fmt.Sprintf("%.1f Mbps", bytesToMbps(bytesPerSec))
 }
 
-func buildTooltipSummary(state apptelemetry.State) string {
-	return fmt.Sprintf(
-		"%s | MEM %.1f/%.1f GB | GPUMEM %.1f/%.1f GB | LAT %s | LOSS %.1f%%",
-		buildTaskbarSummary(state),
-		bytesToGB(state.MemoryUsedBytes),
-		bytesToGB(state.MemoryTotalBytes),
-		bytesToGB(state.GPUMemoryUsedBytes),
-		bytesToGB(state.GPUMemoryTotalBytes),
-		state.Latency,
-		state.PacketLossPercent,
-	)
+func formatUsedOfTotal(used, total uint64) string {
+	return fmt.Sprintf("%.1f of %.1f GB", bytesToGB(used), bytesToGB(total))
 }
 
+// Network speeds use decimal units: 1 Mbps is 1,000,000 bits per second.
 func bytesToMbps(value float64) float64 {
-	// convert bytes/sec to megabits/sec
-	return (value * 8) / (1024 * 1024)
+	return value * 8 / 1_000_000
 }
 
+// Memory uses binary units, as Windows itself does.
 func bytesToGB(value uint64) float64 {
 	return float64(value) / (1024 * 1024 * 1024)
 }

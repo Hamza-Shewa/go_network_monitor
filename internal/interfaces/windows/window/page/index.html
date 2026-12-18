@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-tab="{{tab}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{policy}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Usage Monitor</title>
+{{styles}}
+</head>
+<body>
+<svg class="defs" aria-hidden="true">
+  <symbol id="icon-down" viewBox="0 0 16 16"><path d="M8 2.5v10M3.8 8.6 8 12.8l4.2-4.2"/></symbol>
+  <symbol id="icon-up" viewBox="0 0 16 16"><path d="M8 13.5v-10M3.8 7.4 8 3.2l4.2 4.2"/></symbol>
+  <symbol id="icon-back" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></symbol>
+</svg>
+
+<header>
+  <h1 class="sr-only">Usage Monitor</h1>
+  <div role="tablist" aria-label="Views">
+    <button role="tab" id="tab-graph" aria-controls="view-graph">Graph</button>
+    <button role="tab" id="tab-apps" aria-controls="view-apps">Apps</button>
+    <button role="tab" id="tab-alerts" aria-controls="view-alerts">Alerts</button>
+    <button role="tab" id="tab-system" aria-controls="view-system">System</button>
+  </div>
+</header>
+
+<main>
+  <section id="notice" role="status">
+    <div id="notice-box" hidden>
+      <h2 id="notice-title"></h2>
+      <p id="notice-text"></p>
+      <p id="notice-detail"></p>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="view-graph" aria-labelledby="tab-graph" hidden>
+    <fieldset class="periods" id="graph-periods"><legend class="sr-only">Period</legend></fieldset>
+    <div class="columns">
+      <div class="card graph-card">
+        <div class="figures" id="graph-figures"></div>
+        <div class="chart" id="graph-chart"></div>
+        <p class="message" id="graph-message"></p>
+      </div>
+      <div class="card list-card">
+        <h2 id="graph-apps-title"></h2>
+        <ul id="graph-apps" tabindex="0" aria-labelledby="graph-apps-title"></ul>
+        <p class="message" id="graph-apps-message"></p>
+      </div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="view-apps" aria-labelledby="tab-apps" hidden>
+    <div class="toolbar">
+      <fieldset class="periods" id="apps-periods"><legend class="sr-only">Period</legend></fieldset>
+      <p class="summary" id="apps-summary"></p>
+    </div>
+    <div class="card table-card" id="apps-list">
+      <table id="apps-table">
+        <caption class="sr-only">Apps, and how much each received and sent</caption>
+        <thead><tr id="apps-head"></tr></thead>
+        <tbody id="apps-body"></tbody>
+      </table>
+      <p class="message" id="apps-message"></p>
+    </div>
+    <div class="card graph-card" id="app-detail" hidden>
+      <div class="detail-head">
+        <button class="plain" id="app-back"><svg class="icon" aria-hidden="true"><use href="#icon-back"/></svg>All apps</button>
+        <div class="detail-name">
+          <h2 id="app-name"></h2>
+          <p class="path" id="app-path"></p>
+        </div>
+        <div class="figures small" id="app-figures"></div>
+      </div>
+      <div class="chart" id="app-chart"></div>
+      <p class="message" id="app-message"></p>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="view-alerts" aria-labelledby="tab-alerts" hidden>
+    <p class="intro" id="alerts-intro"></p>
+    <div class="card alerts-card" id="alerts-card">
+      <div id="alerts-list"></div>
+      <p class="message" id="alerts-message"></p>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="view-system" aria-labelledby="tab-system" hidden>
+    <p class="intro" id="system-intro"></p>
+    <div class="tiles" id="system-tiles"></div>
+    <p class="message" id="system-message"></p>
+  </section>
+</main>
+
+<div class="sr-only" id="announcer" aria-live="polite"></div>
+{{scripts}}
+</body>
+</html>

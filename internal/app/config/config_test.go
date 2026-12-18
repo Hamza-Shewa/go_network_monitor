@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -46,5 +47,31 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	}
 	if loaded.PollInterval != original.PollInterval {
 		t.Fatalf("PollInterval = %s, want %s", loaded.PollInterval, original.PollInterval)
+	}
+}
+
+func TestLoadOrCreateRecoversFromDamagedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	damaged := []byte(`{"probeTarget": "8.8`)
+	if err := os.WriteFile(path, damaged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadOrCreate(path)
+	if err != nil {
+		t.Fatalf("LoadOrCreate() error = %v, want defaults", err)
+	}
+	if cfg.ProbeTarget != Default().ProbeTarget || cfg.PollInterval != Default().PollInterval {
+		t.Fatalf("got %+v, want defaults", cfg)
+	}
+	kept, err := os.ReadFile(path + ".damaged")
+	if err != nil {
+		t.Fatalf("damaged config was not kept: %v", err)
+	}
+	if string(kept) != string(damaged) {
+		t.Fatalf("kept copy = %q, want the original bytes", kept)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatalf("config on disk is still unreadable: %v", err)
 	}
 }
