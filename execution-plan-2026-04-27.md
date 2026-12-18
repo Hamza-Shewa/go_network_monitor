@@ -256,7 +256,7 @@ These items were marked done but did not work. They do now:
 - [x] History per minute (7 days) and per hour (2 years)
 - [x] Pop-up when an app uses the network for the first time
 - [x] Window with live graph, history, apps, alerts and system load
-- [ ] Check the installed service on a real machine, which needs an administrator
+- [x] Check the installed service on a real machine (100 MB download counted as 100.15 MB; history kept over an update; alert for an unknown program)
 
 Not started:
 
