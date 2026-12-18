@@ -14,6 +14,9 @@ const (
 	HealthDegraded HealthStatus = "degraded"
 )
 
+// staleReason marks a state whose numbers are too old to trust.
+const staleReason = "no new data"
+
 type Thresholds struct {
 	MaxCPUPercent        float64
 	MaxMemoryPercent     float64
@@ -38,6 +41,7 @@ type State struct {
 	MemoryPercent         float64
 	MemoryUsedBytes       uint64
 	MemoryTotalBytes      uint64
+	GPUAvailable          bool
 	GPUPercent            float64
 	GPUMemoryPercent      float64
 	GPUMemoryUsedBytes    uint64
@@ -47,6 +51,7 @@ type State struct {
 	TotalBytesReceived    uint64
 	TotalBytesSent        uint64
 	Latency               time.Duration
+	LatencyAvailable      bool
 	PacketLossPercent     float64
 	ProbeAvailable        bool
 	Status                HealthStatus
@@ -59,6 +64,7 @@ func BuildState(sample telemetry.MetricSample, now time.Time, thresholds Thresho
 		CPUPercent:            sample.System.CPUPercent,
 		MemoryUsedBytes:       sample.System.MemoryUsedBytes,
 		MemoryTotalBytes:      sample.System.MemoryTotalBytes,
+		GPUAvailable:          sample.System.GPUAvailable,
 		GPUPercent:            sample.System.GPUPercent,
 		GPUMemoryUsedBytes:    sample.System.GPUMemoryUsedBytes,
 		GPUMemoryTotalBytes:   sample.System.GPUMemoryTotalBytes,
@@ -67,8 +73,9 @@ func BuildState(sample telemetry.MetricSample, now time.Time, thresholds Thresho
 		TotalBytesReceived:    sample.Network.TotalBytesReceived,
 		TotalBytesSent:        sample.Network.TotalBytesSent,
 		Latency:               sample.Probe.Latency,
+		LatencyAvailable:      sample.Probe.Latency > 0,
 		PacketLossPercent:     sample.Probe.PacketLossPercent,
-		ProbeAvailable:        sample.Probe.LossAvailable || sample.Probe.Latency > 0,
+		ProbeAvailable:        sample.Probe.Available,
 		Status:                HealthHealthy,
 	}
 
@@ -81,7 +88,7 @@ func BuildState(sample telemetry.MetricSample, now time.Time, thresholds Thresho
 
 	if thresholds.StaleAfter > 0 && now.Sub(sample.Timestamp) > thresholds.StaleAfter {
 		state.Status = HealthDegraded
-		state.Reasons = append(state.Reasons, "stale sample")
+		state.Reasons = append(state.Reasons, staleReason)
 		return state
 	}
 

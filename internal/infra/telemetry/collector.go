@@ -1,170 +1,135 @@
+// Package telemetry reads whole-machine metrics from Windows.
 package telemetry
 
 import (
 	"context"
-	"encoding/json"
-	"math"
-	"net"
-	"os/exec"
-	"runtime"
-	"strconv"
-	"strings"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
-	gosnet "github.com/shirou/gopsutil/v4/net"
 
 	domaintelemetry "usage_monitor/internal/domain/telemetry"
 )
 
-type GopsutilCollector struct {
-	probeTarget string
-	lastSample  *rawSnapshot
+// gpuSource reads the primary graphics card. ok is false when there is no
+// reading to show.
+type gpuSource interface {
+	Read() (usage gpuUsage, ok bool)
+}
+
+type gpuUsage struct {
+	Name             string
+	Percent          float64
+	MemoryUsedBytes  uint64
+	MemoryTotalBytes uint64
+}
+
+// probeSource returns the latest finished connection check without waiting.
+type probeSource interface {
+	Latest() domaintelemetry.ProbeMetrics
+}
+
+// Collector implements the telemetry Source. Collect is called from a single
+// goroutine and never waits on the network.
+type Collector struct {
+	probe    probeSource
+	gpu      gpuSource
+	adapters func() ([]adapterCounters, error)
+	last     *rawSnapshot
 }
 
 type rawSnapshot struct {
 	collectedAt time.Time
 	cpuTimes    cpu.TimesStat
-	interfaces  map[string]gosnet.IOCountersStat
+	adapters    map[uint64]adapterCounters
 }
 
-func NewGopsutilCollector(probeTarget string) *GopsutilCollector {
-	return &GopsutilCollector{probeTarget: strings.TrimSpace(probeTarget)}
+// NewCollector returns a collector. probe and gpu may be nil.
+func NewCollector(probe *Prober, gpu *GPUReader) *Collector {
+	c := &Collector{adapters: readAdapters}
+	if probe != nil {
+		c.probe = probe
+	}
+	if gpu != nil {
+		c.gpu = gpu
+	}
+	return c
 }
 
-func (c *GopsutilCollector) Collect(ctx context.Context) (domaintelemetry.MetricSample, error) {
-	collectedAt := time.Now()
+func (c *Collector) Collect(context.Context) (domaintelemetry.MetricSample, error) {
+	now := time.Now()
 
-	cpuTimes, err := currentCpuTimes()
+	cpuTimes, err := currentCPUTimes()
 	if err != nil {
-		return domaintelemetry.MetricSample{}, err
+		return domaintelemetry.MetricSample{}, fmt.Errorf("read cpu times: %w", err)
 	}
-
-	memoryUsage, err := mem.VirtualMemory()
+	memory, err := mem.VirtualMemory()
 	if err != nil {
-		return domaintelemetry.MetricSample{}, err
+		return domaintelemetry.MetricSample{}, fmt.Errorf("read memory: %w", err)
 	}
-
-	interfaceCounters, err := gosnet.IOCounters(true)
+	adapters, err := c.adapters()
 	if err != nil {
-		return domaintelemetry.MetricSample{}, err
+		return domaintelemetry.MetricSample{}, fmt.Errorf("read network adapters: %w", err)
 	}
 
 	sample := domaintelemetry.MetricSample{
-		Timestamp: collectedAt,
+		Timestamp: now,
 		System: domaintelemetry.SystemUsage{
 			CPUPercent:       c.cpuPercent(cpuTimes),
-			MemoryUsedBytes:  memoryUsage.Used,
-			MemoryTotalBytes: memoryUsage.Total,
+			MemoryUsedBytes:  memory.Used,
+			MemoryTotalBytes: memory.Total,
 		},
-		Network: domaintelemetry.NetworkUsage{},
 	}
 
-	if gpu, ok := collectGpuMetrics(ctx); ok {
-		sample.System.GPUPercent = gpu.UsagePercent
-		sample.System.GPUMemoryUsedBytes = gpu.MemoryUsedBytes
-		sample.System.GPUMemoryTotalBytes = gpu.MemoryTotalBytes
+	var previous map[uint64]adapterCounters
+	var elapsed float64
+	if c.last != nil {
+		previous = c.last.adapters
+		elapsed = now.Sub(c.last.collectedAt).Seconds()
 	}
+	sample.Network, sample.Interfaces = summarizeAdapters(adapters, previous, elapsed)
 
-	if c.lastSample != nil {
-		elapsed := collectedAt.Sub(c.lastSample.collectedAt).Seconds()
-		if elapsed > 0 {
-			for _, counters := range interfaceCounters {
-				previous, found := c.lastSample.interfaces[counters.Name]
-				if !found {
-					continue
-				}
-
-				sample.Network.BytesReceivedPerSec += bytesPerSecond(counters.BytesRecv, previous.BytesRecv, elapsed)
-				sample.Network.BytesSentPerSec += bytesPerSecond(counters.BytesSent, previous.BytesSent, elapsed)
-				sample.Network.TotalBytesReceived += counters.BytesRecv
-				sample.Network.TotalBytesSent += counters.BytesSent
-
-				sample.Interfaces = append(sample.Interfaces, domaintelemetry.InterfaceSnapshot{
-					Name:                counters.Name,
-					BytesReceivedPerSec: bytesPerSecond(counters.BytesRecv, previous.BytesRecv, elapsed),
-					BytesSentPerSec:     bytesPerSecond(counters.BytesSent, previous.BytesSent, elapsed),
-					TotalBytesReceived:  counters.BytesRecv,
-					TotalBytesSent:      counters.BytesSent,
-					PacketsReceived:     counters.PacketsRecv,
-					PacketsSent:         counters.PacketsSent,
-					ErrorsReceived:      counters.Errin,
-					ErrorsSent:          counters.Errout,
-					DroppedReceived:     counters.Dropin,
-					DroppedSent:         counters.Dropout,
-				})
-			}
+	if c.gpu != nil {
+		if gpu, ok := c.gpu.Read(); ok {
+			sample.System.GPUAvailable = true
+			sample.System.GPUName = gpu.Name
+			sample.System.GPUPercent = gpu.Percent
+			sample.System.GPUMemoryUsedBytes = gpu.MemoryUsedBytes
+			sample.System.GPUMemoryTotalBytes = gpu.MemoryTotalBytes
 		}
 	}
-
-	if sample.Network.TotalBytesReceived == 0 && sample.Network.TotalBytesSent == 0 {
-		for _, counters := range interfaceCounters {
-			sample.Network.TotalBytesReceived += counters.BytesRecv
-			sample.Network.TotalBytesSent += counters.BytesSent
-			sample.Interfaces = append(sample.Interfaces, domaintelemetry.InterfaceSnapshot{
-				Name:               counters.Name,
-				TotalBytesReceived: counters.BytesRecv,
-				TotalBytesSent:     counters.BytesSent,
-				PacketsReceived:    counters.PacketsRecv,
-				PacketsSent:        counters.PacketsSent,
-				ErrorsReceived:     counters.Errin,
-				ErrorsSent:         counters.Errout,
-				DroppedReceived:    counters.Dropin,
-				DroppedSent:        counters.Dropout,
-			})
-		}
+	if c.probe != nil {
+		sample.Probe = c.probe.Latest()
 	}
 
-	if target := c.probeTarget; target != "" {
-		latency, available := probeLatency(ctx, target)
-		packetLossPercent, lossAvailable := probePacketLoss(ctx, target)
-		sample.Probe = domaintelemetry.ProbeMetrics{
-			Target:            target,
-			Latency:           latency,
-			PacketLossPercent: packetLossPercent,
-			LossAvailable:     available || lossAvailable,
-			SampledAt:         collectedAt,
-		}
-	}
-
-	c.lastSample = &rawSnapshot{
-		collectedAt: collectedAt,
-		cpuTimes:    cpuTimes,
-		interfaces:  indexCounters(interfaceCounters),
-	}
-
+	c.last = &rawSnapshot{collectedAt: now, cpuTimes: cpuTimes, adapters: indexAdapters(adapters)}
 	return sample, nil
 }
 
-func (c *GopsutilCollector) cpuPercent(current cpu.TimesStat) float64 {
-	if c.lastSample == nil {
+func (c *Collector) cpuPercent(current cpu.TimesStat) float64 {
+	if c.last == nil {
 		return 0
 	}
 
-	previous := c.lastSample.cpuTimes
-	currentTotal := cpuTotal(current)
-	previousTotal := cpuTotal(previous)
-	totalDelta := currentTotal - previousTotal
-	if totalDelta <= 0 {
+	previous := c.last.cpuTimes
+	totalDelta := cpuTotal(current) - cpuTotal(previous)
+	activeDelta := totalDelta - (current.Idle - previous.Idle) - (current.Iowait - previous.Iowait)
+	if totalDelta <= 0 || activeDelta < 0 {
 		return 0
 	}
 
-	activeDelta := (currentTotal - current.Idle - current.Iowait) - (previousTotal - previous.Idle - previous.Iowait)
-	if activeDelta < 0 {
-		return 0
-	}
-
-	return (activeDelta / totalDelta) * 100
+	return activeDelta / totalDelta * 100
 }
 
-func currentCpuTimes() (cpu.TimesStat, error) {
+func currentCPUTimes() (cpu.TimesStat, error) {
 	times, err := cpu.Times(false)
 	if err != nil {
 		return cpu.TimesStat{}, err
 	}
 	if len(times) == 0 {
-		return cpu.TimesStat{}, context.DeadlineExceeded
+		return cpu.TimesStat{}, errors.New("no cpu times reported")
 	}
 
 	return times[0], nil
@@ -172,103 +137,4 @@ func currentCpuTimes() (cpu.TimesStat, error) {
 
 func cpuTotal(times cpu.TimesStat) float64 {
 	return times.User + times.System + times.Idle + times.Nice + times.Iowait + times.Irq + times.Softirq + times.Steal + times.Guest + times.GuestNice
-}
-
-func bytesPerSecond(current, previous uint64, elapsedSeconds float64) float64 {
-	if elapsedSeconds <= 0 || current < previous {
-		return 0
-	}
-
-	return float64(current-previous) / elapsedSeconds
-}
-
-func indexCounters(counters []gosnet.IOCountersStat) map[string]gosnet.IOCountersStat {
-	indexed := make(map[string]gosnet.IOCountersStat, len(counters))
-	for _, counter := range counters {
-		indexed[counter.Name] = counter
-	}
-
-	return indexed
-}
-
-func probeLatency(ctx context.Context, target string) (time.Duration, bool) {
-	host, port, err := net.SplitHostPort(target)
-	if err != nil || host == "" {
-		return 0, false
-	}
-
-	if _, err := strconv.Atoi(port); err != nil {
-		return 0, false
-	}
-
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	start := time.Now()
-	conn, err := dialer.DialContext(ctx, "tcp", target)
-	if err != nil {
-		return 0, false
-	}
-	defer conn.Close()
-
-	latency := time.Since(start)
-	if latency < 0 || math.IsInf(latency.Seconds(), 0) {
-		return 0, false
-	}
-
-	return latency, true
-}
-
-func probePacketLoss(ctx context.Context, target string) (float64, bool) {
-	const attempts = 4
-
-	var failures int
-	var performed int
-	for range attempts {
-		performed++
-		latency, ok := probeLatency(ctx, target)
-		if !ok || latency <= 0 {
-			failures++
-		}
-	}
-
-	if performed == 0 {
-		return 0, false
-	}
-
-	return float64(failures) / float64(performed) * 100, true
-}
-
-type gpuMetrics struct {
-	UsagePercent     float64 `json:"gpuUsagePercent"`
-	MemoryUsedBytes  uint64  `json:"gpuMemoryUsedBytes"`
-	MemoryTotalBytes uint64  `json:"gpuMemoryTotalBytes"`
-}
-
-func collectGpuMetrics(ctx context.Context) (gpuMetrics, bool) {
-	if runtime.GOOS != "windows" {
-		return gpuMetrics{}, false
-	}
-
-	script := `$ErrorActionPreference='SilentlyContinue';` +
-		`$usage=Get-Counter '\\GPU Engine(*engtype_3D)\\Utilization Percentage';` +
-		`$usageValue=0; if ($usage -and $usage.CounterSamples) {$usageValue=($usage.CounterSamples | Measure-Object CookedValue -Average).Average};` +
-		`$used=0; $usageMem=Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage'; if ($usageMem -and $usageMem.CounterSamples) {$used=($usageMem.CounterSamples | Measure-Object CookedValue -Sum).Sum};` +
-		`$total=0; $limitMem=Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Limit'; if ($limitMem -and $limitMem.CounterSamples) {$total=($limitMem.CounterSamples | Measure-Object CookedValue -Sum).Sum};` +
-		`[pscustomobject]@{gpuUsagePercent=[math]::Round([double]$usageValue,2);gpuMemoryUsedBytes=[uint64]$used;gpuMemoryTotalBytes=[uint64]$total} | ConvertTo-Json -Compress`
-
-	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
-	output, err := command.Output()
-	if err != nil || len(output) == 0 {
-		return gpuMetrics{}, false
-	}
-
-	var metrics gpuMetrics
-	if err := json.Unmarshal(output, &metrics); err != nil {
-		return gpuMetrics{}, false
-	}
-
-	if metrics.UsagePercent == 0 && metrics.MemoryUsedBytes == 0 && metrics.MemoryTotalBytes == 0 {
-		return gpuMetrics{}, false
-	}
-
-	return metrics, true
 }

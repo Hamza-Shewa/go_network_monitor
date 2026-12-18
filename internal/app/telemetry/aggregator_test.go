@@ -1,6 +1,8 @@
 package telemetry
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +27,7 @@ func TestBuildStateHealthy(t *testing.T) {
 		Probe: telemetry.ProbeMetrics{
 			Latency:           100 * time.Millisecond,
 			PacketLossPercent: 0,
-			LossAvailable:     true,
+			Available:         true,
 		},
 	}
 
@@ -51,7 +53,7 @@ func TestBuildStateWarning(t *testing.T) {
 		Probe: telemetry.ProbeMetrics{
 			Latency:           400 * time.Millisecond,
 			PacketLossPercent: 9,
-			LossAvailable:     true,
+			Available:         true,
 		},
 	}
 
@@ -91,5 +93,63 @@ func TestAggregatorSmoothsRepeatedSamples(t *testing.T) {
 
 	if state.CPUPercent != 23.333333333333332 {
 		t.Fatalf("CPUPercent = %v, want smoothed average", state.CPUPercent)
+	}
+}
+
+func TestAggregatorIgnoresFailedProbesInLatency(t *testing.T) {
+	aggregator := NewAggregator(DefaultThresholds())
+	base := time.Date(2026, 4, 27, 12, 0, 0, 0, time.UTC)
+	answered := telemetry.MetricSample{Timestamp: base, Probe: telemetry.ProbeMetrics{Latency: 100 * time.Millisecond}}
+	failed := telemetry.MetricSample{Timestamp: base.Add(time.Second)}
+
+	aggregator.Build(answered, base)
+	state := aggregator.Build(failed, base.Add(time.Second))
+
+	if state.Latency != 100*time.Millisecond {
+		t.Fatalf("Latency = %s, want 100ms: a failed probe is not a 0ms reply", state.Latency)
+	}
+}
+
+func TestCurrentGoesStaleWithoutNewSamples(t *testing.T) {
+	aggregator := NewAggregator(DefaultThresholds())
+	base := time.Date(2026, 4, 27, 12, 0, 0, 0, time.UTC)
+	aggregator.Build(telemetry.MetricSample{Timestamp: base}, base)
+
+	if state, ok := aggregator.Current(base.Add(10 * time.Second)); !ok || state.Status != HealthHealthy {
+		t.Fatalf("at 10s: ok=%v status=%s, want healthy", ok, state.Status)
+	}
+	state, _ := aggregator.Current(base.Add(11 * time.Second))
+	if state.Status != HealthDegraded || len(state.Reasons) != 1 {
+		t.Fatalf("at 11s: status=%s reasons=%v, want degraded with one reason", state.Status, state.Reasons)
+	}
+}
+
+func TestCurrentReportsCollectionFailureUntilNextSample(t *testing.T) {
+	aggregator := NewAggregator(DefaultThresholds())
+	base := time.Date(2026, 4, 27, 12, 0, 0, 0, time.UTC)
+
+	if _, ok := aggregator.Current(base); ok {
+		t.Fatal("expected nothing to report before the first sample")
+	}
+
+	aggregator.Fail(errors.New("access denied"))
+	state, ok := aggregator.Current(base)
+	if !ok || state.Status != HealthDegraded || len(state.Reasons) != 1 || !strings.Contains(state.Reasons[0], "access denied") {
+		t.Fatalf("ok=%v state=%+v, want degraded naming the error", ok, state)
+	}
+
+	aggregator.Build(telemetry.MetricSample{Timestamp: base}, base)
+	if state, _ := aggregator.Current(base); state.Status != HealthHealthy {
+		t.Fatalf("status = %s after a good sample, want healthy", state.Status)
+	}
+}
+
+func TestLatencyUnavailableWhenAllRecentProbesFailed(t *testing.T) {
+	aggregator := NewAggregator(DefaultThresholds())
+	now := time.Now()
+	state := aggregator.Build(telemetry.MetricSample{Timestamp: now, Probe: telemetry.ProbeMetrics{Available: true, PacketLossPercent: 100}}, now)
+
+	if state.LatencyAvailable || state.Status != HealthWarning {
+		t.Fatalf("available=%v status=%s, want no latency and a warning", state.LatencyAvailable, state.Status)
 	}
 }
