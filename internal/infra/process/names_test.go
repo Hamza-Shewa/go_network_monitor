@@ -33,7 +33,7 @@ func newWorld() (*world, *Names) {
 		devices: &deviceMap{read: func() map[string]string {
 			return map[string]string{"C:": `\Device\HarddiskVolume3`}
 		}},
-		describe: &descriptions{read: func(path string) string {
+		describe: &descriptions{start: func(work func()) { work() }, read: func(path string) string {
 			w.reads++
 			return w.descriptions[path]
 		}},
@@ -156,36 +156,38 @@ func TestStartDuringLookupWins(t *testing.T) {
 	expectApp(t, n, 10, traffic.AppFromPath(`C:\new.exe`))
 }
 
-func TestSlowFileDoesNotBlockOthers(t *testing.T) {
+func TestSlowFileBlocksNothing(t *testing.T) {
 	_, n := newWorld()
+	n.describe.start = func(work func()) { go work() }
 	reading, release := make(chan struct{}), make(chan struct{})
-	n.Started(12, `C:\known.exe`)
-	expectApp(t, n, 12, traffic.AppFromPath(`C:\known.exe`))
 	n.describe.read = func(string) string {
 		close(reading)
 		<-release
 		return "Slow app"
 	}
-	n.Started(10, `C:\slow.exe`)
 
-	slow := make(chan string)
-	go func() { slow <- n.App(10).Name }()
-	<-reading
-	others := make(chan struct{})
-	go func() {
-		n.App(12)
-		n.Started(14, `C:\b.exe`)
-		n.Exited(10)
-		close(others)
-	}()
+	n.Started(10, `C:\slow.exe`)
+	answered := make(chan traffic.App)
+	go func() { answered <- n.App(10) }()
 	select {
-	case <-others:
+	case app := <-answered:
+		if want := traffic.AppFromPath(`C:\slow.exe`); app != want {
+			t.Fatalf("App = %+v, want the file name until the description is known", app)
+		}
 	case <-time.After(5 * time.Second):
-		t.Error("a slow file blocks known processes")
+		close(release)
+		t.Fatal("App waits for the file")
 	}
+	<-reading
+	n.Exited(10)
 	close(release)
-	if name := <-slow; name != "Slow app" {
-		t.Fatalf("name = %q", name)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for n.App(10).Name != "Slow app" {
+		if time.Now().After(deadline) {
+			t.Fatalf("name = %q, want the description", n.App(10).Name)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if n.entries[10].expires.IsZero() {
 		t.Fatal("the exit during the read was lost")
@@ -244,7 +246,8 @@ func TestConcurrentUse(t *testing.T) {
 				case 1:
 					n.Exited(id)
 				default:
-					if app := n.App(id); app.Name != "A" {
+					// The file name stands in while another goroutine reads the file.
+					if app := n.App(id); app.Name != "A" && app.Name != "a.exe" {
 						t.Errorf("App(%d) = %+v", id, app)
 						return
 					}

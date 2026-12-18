@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"usage_monitor/internal/domain/traffic"
@@ -76,19 +76,12 @@ func (s *Source) Run(ctx context.Context, handle func(traffic.Flow)) error {
 
 	select {
 	case <-ctx.Done():
-		d.stop()
-		// Errors are not reported: the caller asked for the end, and a session
-		// that stays behind is removed at the next start.
-		_ = trace.Close()
-		select {
-		case <-ended:
-		case <-time.After(s.stopTimeout):
-		}
+		d.stopped.Store(true)
+		s.close(trace, ended)
 		return nil
 	case err := <-ended:
-		d.stop()
 		// Processing can fail while the session itself is still alive.
-		_ = trace.Close()
+		s.close(trace, nil)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -99,6 +92,31 @@ func (s *Source) Run(ctx context.Context, handle func(traffic.Flow)) error {
 	}
 }
 
+// close ends a session and waits until it delivered its last event, but not for
+// long: a program that hangs here could not be stopped or save its data. Errors
+// are not reported, because a session that stays behind is removed at the next
+// start. ended is nil when delivery is already over.
+func (s *Source) close(trace session, ended <-chan error) {
+	timeout := time.After(s.stopTimeout)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = trace.Close()
+	}()
+	select {
+	case <-closed:
+	case <-timeout:
+		return
+	}
+	if ended == nil {
+		return
+	}
+	select {
+	case <-ended:
+	case <-timeout:
+	}
+}
+
 // dispatcher hands events to the caller until it is stopped. Windows still
 // delivers buffered events after a session was told to end, and the caller does
 // not expect any once Run returned.
@@ -106,20 +124,11 @@ type dispatcher struct {
 	processes ProcessObserver
 	handle    func(traffic.Flow)
 
-	mu      sync.Mutex
-	stopped bool
-}
-
-func (d *dispatcher) stop() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.stopped = true
+	stopped atomic.Bool
 }
 
 func (d *dispatcher) dispatch(e event) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.stopped {
+	if d.stopped.Load() {
 		return
 	}
 

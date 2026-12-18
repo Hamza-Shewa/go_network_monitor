@@ -186,3 +186,30 @@ func TestRunDoesNotTraceWhenAlreadyCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStopDoesNotWaitForAStuckHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	trace := newFakeSession()
+	stuck, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	done := start(ctx, sourceWith(trace, &recorder{}), func(traffic.Flow) { close(stuck); <-release })
+	trace.events <- event{id: 10, data: networkEvent(7, 100, "1.1.1.1", "10.0.0.2")}
+	<-stuck
+	cancel()
+	if err := wait(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopDoesNotWaitForAStuckClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	trace, release := newFakeSession(), make(chan struct{})
+	defer close(release)
+	trace.onClose = func(func(event)) { <-release }
+	done := start(ctx, sourceWith(trace, &recorder{}), func(traffic.Flow) {})
+	trace.events <- event{id: 12}
+	cancel()
+	if err := wait(t, done); err != nil {
+		t.Fatal(err)
+	}
+}

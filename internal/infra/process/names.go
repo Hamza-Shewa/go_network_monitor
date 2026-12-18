@@ -53,13 +53,13 @@ func NewNames() *Names {
 		now:      time.Now,
 		lookup:   processPath,
 		devices:  &deviceMap{read: readDevices},
-		describe: &descriptions{read: fileDescription},
+		describe: &descriptions{read: fileDescription, start: func(work func()) { go work() }},
 		entries:  make(map[uint32]*entry),
 	}
 }
 
-// App returns the app a process belongs to. The first call for a process may
-// read from disk; later calls are answered from memory.
+// App returns the app a process belongs to. It never waits for a file: until the
+// program has been read in the background, its name is the file name.
 func (n *Names) App(processID uint32) traffic.App {
 	// The idle process and the Windows kernel.
 	if processID == 0 || processID == 4 {
@@ -137,12 +137,15 @@ func (n *Names) find(processID uint32, old *entry) *entry {
 	return e
 }
 
-// name completes an entry with the program's friendly name. That reads the
-// program file, so it must not hold the lock.
+// name completes an entry with the program's friendly name, once that is known.
 func (n *Names) name(processID uint32, old *entry) *entry {
+	description, ok := n.describe.of(old.app)
+	if !ok {
+		return old
+	}
 	e := *old
 	e.named = true
-	if description := n.describe.of(e.app); description != "" {
+	if description != "" {
 		e.app.Name = description
 	}
 
