@@ -12,6 +12,7 @@ import (
 	apptelemetry "usage_monitor/internal/app/telemetry"
 	"usage_monitor/internal/domain/telemetry"
 	"usage_monitor/internal/interfaces/windows/shell"
+	"usage_monitor/internal/protocol"
 )
 
 // Collector runs the sampling loop until ctx is cancelled.
@@ -19,16 +20,41 @@ type Collector interface {
 	Run(ctx context.Context, handle func(telemetry.MetricSample), report apptelemetry.ErrorReporter) error
 }
 
+// ServiceState says whether the background service can be asked.
+type ServiceState int
+
+const (
+	ServiceUnknown ServiceState = iota
+	ServiceNotInstalled
+	ServiceStopped
+	ServiceRunning
+)
+
+// Options connect the tray to the rest of the app. Every field is required.
+type Options struct {
+	// Alerts returns alerts with an ID above after, newest first.
+	Alerts func(ctx context.Context, after int64, limit int) ([]protocol.Alert, error)
+	// ServiceState is asked each time the menu opens.
+	ServiceState func() ServiceState
+	// OpenWindow shows the main window on a tab of package window.
+	OpenWindow func(tab string)
+	// InstallService and RemoveService ask for admin rights and return at once.
+	InstallService func()
+	RemoveService  func()
+}
+
 // icon is the part of shell.NotifyIcon the app draws on.
 type icon interface {
 	SetIcon(png []byte)
 	SetTooltip(text string)
+	ShowMessage(title, text string)
 	Run(ctx context.Context) error
 }
 
 type App struct {
 	aggregator   *apptelemetry.Aggregator
 	collector    Collector
+	options      Options
 	icon         icon
 	lightTaskbar func() bool
 	now          func() time.Time
@@ -51,15 +77,20 @@ type iconKey struct {
 	light            bool
 }
 
-func New(collector Collector, aggregator *apptelemetry.Aggregator) *App {
+func New(collector Collector, aggregator *apptelemetry.Aggregator, options Options) *App {
 	a := &App{
 		collector:    collector,
 		aggregator:   aggregator,
+		options:      options,
 		lightTaskbar: lightTaskbar,
 		now:          time.Now,
 		shown:        view{tooltip: "usage_monitor: waiting for data", lines: []string{"Status: waiting for data"}},
 	}
-	a.icon = shell.NewNotifyIcon(shell.Options{Menu: a.menu})
+	a.icon = shell.NewNotifyIcon(shell.Options{
+		Menu:           a.menu,
+		Activate:       func() { options.OpenWindow("graph") },
+		MessageClicked: func() { options.OpenWindow("alerts") },
+	})
 	return a
 }
 
@@ -75,6 +106,7 @@ func (a *App) Run(ctx context.Context) error {
 
 	background.Go(func() { a.collect(ctx) })
 	background.Go(func() { a.refreshEverySecond(ctx) })
+	background.Go(func() { a.watchAlerts(ctx) })
 
 	return a.icon.Run(ctx)
 }
@@ -147,10 +179,15 @@ func (a *App) refresh() {
 }
 
 func (a *App) menu() []shell.MenuItem {
+	service := a.options.ServiceState() // before the lock: it asks Windows
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	var items []shell.MenuItem
+	items := []shell.MenuItem{
+		{Title: "Open Usage Monitor", Click: func() { a.options.OpenWindow("graph") }},
+		{},
+	}
 	if a.paused {
 		items = append(items, shell.MenuItem{Title: "Display paused"})
 	}
@@ -161,9 +198,20 @@ func (a *App) menu() []shell.MenuItem {
 	if a.paused {
 		toggle = shell.MenuItem{Title: "Resume display", Click: func() { a.setPaused(false) }}
 	}
+	items = append(items, shell.MenuItem{}, toggle)
+	switch service {
+	case ServiceNotInstalled:
+		items = append(items, shell.MenuItem{Title: "Install background service...", Click: a.options.InstallService})
+	case ServiceStopped:
+		items = append(items,
+			shell.MenuItem{Title: "Background service: stopped"},
+			// Installing again repairs and starts it.
+			shell.MenuItem{Title: "Repair background service...", Click: a.options.InstallService},
+			shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
+	case ServiceRunning:
+		items = append(items, shell.MenuItem{Title: "Remove background service...", Click: a.options.RemoveService})
+	}
 	return append(items,
-		shell.MenuItem{},
-		toggle,
 		shell.MenuItem{Title: "Quit", Click: func() { a.quit() }},
 	)
 }

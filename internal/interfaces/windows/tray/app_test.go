@@ -14,19 +14,26 @@ import (
 
 	apptelemetry "usage_monitor/internal/app/telemetry"
 	"usage_monitor/internal/domain/telemetry"
+	"usage_monitor/internal/protocol"
 )
 
 // fakeIcon records what the app draws and runs until cancelled.
 type fakeIcon struct {
-	mu      sync.Mutex
-	icons   int
-	tooltip string
+	mu       sync.Mutex
+	icons    int
+	tooltip  string
+	messages []string
 }
 
 func (f *fakeIcon) SetIcon([]byte) { f.mu.Lock(); f.icons++; f.mu.Unlock() }
 func (f *fakeIcon) SetTooltip(text string) {
 	f.mu.Lock()
 	f.tooltip = text
+	f.mu.Unlock()
+}
+func (f *fakeIcon) ShowMessage(title, text string) {
+	f.mu.Lock()
+	f.messages = append(f.messages, title+": "+text)
 	f.mu.Unlock()
 }
 func (f *fakeIcon) Run(ctx context.Context) error { <-ctx.Done(); return nil }
@@ -38,7 +45,11 @@ func (f collectorFunc) Run(ctx context.Context, handle func(telemetry.MetricSamp
 }
 
 func testApp(collector Collector) (*App, *fakeIcon) {
-	app := New(collector, apptelemetry.NewAggregator(apptelemetry.DefaultThresholds()))
+	app := New(collector, apptelemetry.NewAggregator(apptelemetry.DefaultThresholds()), Options{
+		Alerts:       func(context.Context, int64, int) ([]protocol.Alert, error) { return nil, nil },
+		ServiceState: func() ServiceState { return ServiceUnknown },
+		OpenWindow:   func(string) {},
+	})
 	fake := &fakeIcon{}
 	app.icon = fake
 	app.lightTaskbar = func() bool { return false }
