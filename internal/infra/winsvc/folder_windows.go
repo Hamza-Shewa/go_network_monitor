@@ -17,10 +17,9 @@ var ErrUntrustedFolder = errors.New("folder was not created by the system or an 
 
 // SecureFolder creates a folder only the system and administrators can use.
 //
-// Any user may create folders in ProgramData. Someone could create ours first,
-// keep control of it and plant a database or a link for the service to follow.
-// An existing folder is therefore only used when the system or administrators
-// own it and it is a real folder.
+// The folder belongs where only administrators can create folders, see
+// DataFolder. As a second line of defence, an existing folder is only used when
+// the system or administrators own it and it is not a link.
 func SecureFolder(path string) error {
 	return secureFolder(path, folderAccess, func(owner *windows.SID) bool {
 		return owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)

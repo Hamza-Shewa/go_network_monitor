@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -21,8 +22,8 @@ const (
 	stopWaitHint = 15 * time.Second
 )
 
-// Work does the service's job. It calls ready once it can answer, and returns
-// soon after ctx is cancelled.
+// Work does the service's job. It calls ready when it can answer, which
+// may happen again after it recovered, and returns soon after ctx is cancelled.
 type Work func(ctx context.Context, ready func()) error
 
 // Run hosts work as a Windows service. It only works when Windows started this
@@ -55,7 +56,7 @@ func (h *host) Execute(_ []string, requests <-chan svc.ChangeRequest, changes ch
 	defer cancel()
 	ready := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- h.work(ctx, func() { close(ready) }) }()
+	go func() { done <- h.work(ctx, sync.OnceFunc(func() { close(ready) })) }()
 
 	status := svc.Status{State: svc.StartPending, WaitHint: milliseconds(stopWaitHint)}
 	changes <- status

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,12 +25,17 @@ const (
 )
 
 // DataFolder is where the service keeps history and its log.
+//
+// It is not in ProgramData, the usual place, because every user may create and
+// rename folders there. Someone could put a folder of theirs in our place, keep
+// it open, and later lead the service, which may write anywhere, to other files.
+// In Program Files only administrators can create folders.
 func DataFolder() (string, error) {
-	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	folder, err := installFolder()
 	if err != nil {
-		return "", fmt.Errorf("find ProgramData: %w", err)
+		return "", err
 	}
-	return filepath.Join(base, programFolder), nil
+	return filepath.Join(folder, "data"), nil
 }
 
 func installFolder() (string, error) {
@@ -45,7 +51,7 @@ func installFolder() (string, error) {
 //
 // The copy matters: a service with system rights that runs from a folder users
 // can write to would hand those rights to any program that replaces the file.
-func Install() error {
+func Install() (err error) {
 	source, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("find this program: %w", err)
@@ -57,6 +63,9 @@ func Install() error {
 	data, err := DataFolder()
 	if err != nil {
 		return err
+	}
+	if err := os.MkdirAll(folder, 0o755); err != nil { // inherits the rules of Program Files
+		return fmt.Errorf("create %s: %w", folder, err)
 	}
 	if err := SecureFolder(data); err != nil {
 		return err
@@ -75,16 +84,22 @@ func Install() error {
 		if err := stop(service); err != nil {
 			return err
 		}
+		// A failed update must not leave recording off.
+		existing := service
+		defer func() {
+			if err == nil {
+				return
+			}
+			if startErr := existing.Start(); startErr != nil && !errors.Is(startErr, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+				err = fmt.Errorf("%w (and the old version did not start again: %v)", err, startErr)
+			}
+		}()
 	case !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST):
 		return fmt.Errorf("open service: %w", err)
 	}
-
-	if err := os.MkdirAll(folder, 0o755); err != nil { // inherits the rules of Program Files
-		return fmt.Errorf("create %s: %w", folder, err)
-	}
 	target := filepath.Join(folder, programFile)
 	if !strings.EqualFold(source, target) {
-		if err := copyFile(source, target); err != nil {
+		if err := replaceProgram(source, target); err != nil {
 			return err
 		}
 	}
@@ -162,9 +177,6 @@ func Uninstall(deleteHistory bool) error {
 	if err != nil {
 		return err
 	}
-	if err := removeProgram(folder); err != nil {
-		return err
-	}
 	if deleteHistory {
 		data, err := DataFolder()
 		if err != nil {
@@ -174,23 +186,85 @@ func Uninstall(deleteHistory bool) error {
 			return fmt.Errorf("delete history: %w", err)
 		}
 	}
+	return removeProgram(folder)
+}
+
+// retire moves a program out of the way and deletes it. Windows does not delete a
+// program that runs, but lets it be renamed; such a file goes at the next
+// restart. It gets a name of its own, so that the deletion cannot hit a newer
+// version installed in the meantime. putBack undoes the move.
+func retire(program string) (putBack func() error, err error) {
+	aside := fmt.Sprintf("%s.old-%d", program, time.Now().UnixNano())
+	if err := os.Rename(program, aside); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return func() error { return nil }, nil
+		}
+		return nil, fmt.Errorf("replace %s: %w", program, err)
+	}
+	return func() error { return os.Rename(aside, program) }, nil
+}
+
+// replaceProgram puts a copy of source at target, also while target runs.
+func replaceProgram(source, target string) error {
+	fresh := target + ".new"
+	if err := copyFile(source, fresh); err != nil {
+		return err
+	}
+	putBack, err := retire(target)
+	if err == nil {
+		if err = os.Rename(fresh, target); err != nil {
+			err = errors.Join(fmt.Errorf("replace %s: %w", target, err), putBack())
+		}
+	}
+	if err != nil {
+		os.Remove(fresh)
+		return err
+	}
+	return deleteRetired(target)
+}
+
+// deleteRetired deletes old versions, now or at the next restart.
+func deleteRetired(program string) error {
+	old, err := filepath.Glob(program + ".old-*")
+	if err != nil {
+		return err
+	}
+	for _, path := range old {
+		if os.Remove(path) == nil {
+			continue
+		}
+		if err := deleteAtRestart(path); err != nil {
+			log.Printf("old version stays behind: %v", err)
+		}
+	}
 	return nil
 }
 
-// removeProgram deletes the program folder. Files in use, such as this program
-// when it runs from there, are deleted at the next restart of Windows.
+func deleteAtRestart(path string) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if err := windows.MoveFileEx(name, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT); err != nil {
+		return fmt.Errorf("delete %s at the next restart: %w", path, err)
+	}
+	return nil
+}
+
+// removeProgram deletes the program. Its folder goes too, unless history is left
+// in it.
 func removeProgram(folder string) error {
-	for _, path := range []string{filepath.Join(folder, programFile), folder} {
-		err := os.Remove(path)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		name, convertErr := windows.UTF16PtrFromString(path)
-		if convertErr != nil {
-			return convertErr
-		}
-		if delayErr := windows.MoveFileEx(name, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT); delayErr != nil {
-			return fmt.Errorf("delete %s: %w", path, errors.Join(err, delayErr))
+	program := filepath.Join(folder, programFile)
+	if _, err := retire(program); err != nil {
+		return err
+	}
+	if err := deleteRetired(program); err != nil {
+		return err
+	}
+	if err := os.Remove(folder); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Windows ignores this when the folder is not empty at the restart.
+		if err := deleteAtRestart(folder); err != nil {
+			log.Printf("folder stays behind: %v", err)
 		}
 	}
 	return nil
@@ -228,26 +302,20 @@ func waitFor(service *mgr.Service, want svc.State) error {
 	return fmt.Errorf("the service did not react within %s", stopTimeout)
 }
 
-// copyFile replaces target in one step, so that a failed copy leaves the old
-// program in place.
+// copyFile leaves nothing behind when it fails.
 func copyFile(source, target string) error {
 	in, err := os.Open(source)
 	if err != nil {
 		return fmt.Errorf("read program: %w", err)
 	}
 	defer in.Close()
-	temporary := target + ".new"
-	out, err := os.Create(temporary)
+	out, err := os.Create(target)
 	if err != nil {
 		return fmt.Errorf("copy program: %w", err)
 	}
 	_, err = io.Copy(out, in)
-	err = errors.Join(err, out.Sync(), out.Close())
-	if err == nil {
-		err = os.Rename(temporary, target)
-	}
-	if err != nil {
-		os.Remove(temporary)
+	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
+		os.Remove(target)
 		return fmt.Errorf("copy program: %w", err)
 	}
 	return nil

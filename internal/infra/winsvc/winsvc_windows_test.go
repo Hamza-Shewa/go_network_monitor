@@ -3,6 +3,7 @@ package winsvc
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,6 +62,7 @@ func TestServiceRunsAndStopsCleanly(t *testing.T) {
 	c := startHost(func(ctx context.Context, ready func()) error {
 		<-release
 		ready()
+		ready() // again after a recovery
 		<-ctx.Done()
 		saved = true
 		return nil
@@ -192,18 +194,18 @@ func TestCommandLineIsQuoted(t *testing.T) {
 	}
 }
 
-func TestCopyFileReplacesTarget(t *testing.T) {
+func TestReplaceProgram(t *testing.T) {
 	dir := t.TempDir()
 	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
 	os.WriteFile(source, []byte("version 2"), 0o644)
 	os.WriteFile(target, []byte("version 1 is longer"), 0o644)
-	if err := copyFile(source, target); err != nil {
+	if err := replaceProgram(source, target); err != nil {
 		t.Fatal(err)
 	}
 	if data, _ := os.ReadFile(target); string(data) != "version 2" {
 		t.Fatalf("target = %q", data)
 	}
-	if err := copyFile(filepath.Join(dir, "missing"), target); err == nil {
+	if err := replaceProgram(filepath.Join(dir, "missing"), target); err == nil {
 		t.Fatal("copying a missing file succeeded")
 	}
 	if data, _ := os.ReadFile(target); string(data) != "version 2" {
@@ -211,5 +213,96 @@ func TestCopyFileReplacesTarget(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
 		t.Fatalf("left files behind: %v", entries)
+	}
+}
+
+// startCopy runs a copy of this test program that waits to be killed.
+func startCopy(t *testing.T, program string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(self, program); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(program, "-test.run=TestHelperWaits")
+	command.Env = append(os.Environ(), "WINSVC_TEST_WAIT=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		input.Close() // ends the copy
+		command.Wait()
+	})
+}
+
+func TestHelperWaits(t *testing.T) {
+	if os.Getenv("WINSVC_TEST_WAIT") == "" {
+		t.Skip("only runs as a helper")
+	}
+	io.Copy(io.Discard, os.Stdin)
+}
+
+func TestReplaceProgramThatRuns(t *testing.T) {
+	dir := t.TempDir()
+	source, target := filepath.Join(dir, "new"), filepath.Join(dir, "app.exe")
+	os.WriteFile(source, []byte("version 2"), 0o644)
+	startCopy(t, target)
+	if err := replaceProgram(source, target); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "version 2" {
+		t.Fatalf("target holds %d bytes, want the new version", len(data))
+	}
+}
+
+// A program that runs during the removal is deleted at the next restart. A
+// version installed before that restart must survive it, so nothing may stay
+// behind under the program's own name.
+func TestRemoveProgramThatRunsFreesItsName(t *testing.T) {
+	folder := t.TempDir()
+	program := filepath.Join(folder, programFile)
+	startCopy(t, program)
+	if err := removeProgram(folder); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(program); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the program kept its name: %v", err)
+	}
+}
+
+func TestRemoveProgramKeepsHistory(t *testing.T) {
+	folder := t.TempDir()
+	history := filepath.Join(folder, "data", "history.db")
+	os.Mkdir(filepath.Dir(history), 0o755)
+	os.WriteFile(history, []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(folder, programFile), []byte("x"), 0o644)
+	if err := removeProgram(folder); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(history); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(folder); len(entries) != 1 {
+		t.Fatalf("left behind: %v", entries)
+	}
+}
+
+func TestDataIsWhereOnlyAdministratorsCreateFolders(t *testing.T) {
+	data, err := DataFolder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(data, programFiles+`\`) {
+		t.Fatalf("data folder %s is not in %s", data, programFiles)
 	}
 }
