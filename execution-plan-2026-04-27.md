@@ -28,8 +28,8 @@ Constraints:
 - Assumption: the first deliverable is a local desktop app, not a client-server system.
 - Assumption: near real-time updates are sufficient; sub-second UI refresh is not required everywhere.
 - Assumption: packet-loss and latency metrics can be derived from active probes and interface counters where available.
-- Open question: whether the taskbar requirement means tray icon only, overlay text, or a pinned taskbar companion window.
-- Open question: whether historical charts belong in v1 or a follow-up release.
+- Decided (2026-12-18): the tray icon shows the speed now; text beside the clock comes later.
+- Decided (2026-12-18): history charts are part of the app, recorded per app by a background service.
 
 # Architecture And System Analysis
 
@@ -85,7 +85,7 @@ Task checklist:
 - [x] Capture product scope and release assumptions [Owner: Backend] [Est: 0.5d]
 - [x] Define initial bounded contexts and data entities [Owner: Backend] [Est: 0.5d]
 - [x] Write the execution plan in the project root [Owner: Backend] [Est: 0.5d]
-- [ ] Confirm the Windows tray/taskbar presentation approach [Owner: Product/Backend] [Est: 0.5d]
+- [x] Confirm the Windows tray/taskbar presentation approach [Owner: Product/Backend] [Est: 0.5d]
 
 Exit criteria:
 
@@ -161,7 +161,7 @@ Task checklist:
 
 - [x] Choose the desktop UI framework for Windows integration [Owner: Backend] [Est: 1d]
 - [x] Implement tray icon and quick-status menu [Owner: Backend] [Est: 1.5d]
-- [x] Add taskbar-visible current speed and usage display [Owner: Backend] [Est: 1.5d]
+- [ ] Add taskbar-visible current speed and usage display (the tray icon shows speed; text beside the clock is not built) [Owner: Backend] [Est: 1.5d]
 - [x] Render degraded/alert states clearly [Owner: Backend] [Est: 0.5d]
 - [x] Wire user actions for pause, resume, and quit [Owner: Backend] [Est: 0.5d]
 
@@ -184,7 +184,7 @@ Inputs:
 
 Task checklist:
 
-- [x] Define config schema and defaults [Owner: Backend] [Est: 0.5d]
+- [ ] Define config schema and defaults (probe target and poll interval only; adapters, thresholds and startup are missing) [Owner: Backend] [Est: 0.5d]
 - [x] Persist user settings locally [Owner: Backend] [Est: 1d]
 - [x] Add startup bootstrap and graceful shutdown [Owner: Backend] [Est: 1d]
 - [x] Add logging for startup and collector lifecycle [Owner: Backend] [Est: 0.5d]
@@ -238,6 +238,37 @@ Risks:
 - [x] Fix tray icon payload for Windows systray [Owner: Backend] [Est: 0.5d]
 - [x] Show usage in GB and add GPU telemetry to the shell summary [Owner: Backend] [Est: 1d]
 
+# Review of 2026-12-18
+
+These items were marked done but did not work. They do now:
+
+- [x] GPU usage and memory (always showed 0).
+- [x] Network totals (VPN traffic was counted twice; Mbps was too low by 5%).
+- [x] Latency (failed checks counted as 0 ms) and packet loss, which also blocked updates for up to 10 seconds.
+- [x] Stale-data handling (old numbers stayed on screen) and logging of collector failures.
+- [x] Tray icon (each change leaked a handle and a temporary file) and shutdown with Ctrl+C.
+- [x] Startup with a damaged config file.
+- [x] Windows build (the app opened a console window).
+
+# Phase 7: Traffic per app
+
+- [x] Background service that records traffic per app
+- [x] History per minute (7 days) and per hour (2 years)
+- [x] Pop-up when an app uses the network for the first time
+- [x] Window with live graph, history, apps, alerts and system load
+- [ ] Check the installed service on a real machine, which needs an administrator
+
+Not started:
+
+- [ ] Block apps (firewall)
+- [ ] Show the hosts and countries apps talk to
+- [ ] Data limits
+- [ ] List devices on the network
+- [ ] Settings screen
+- [ ] Speed as text beside the clock
+- [ ] Start the tray with Windows
+- [ ] Installer package
+
 # Risk Register
 
 - Windows shell integration may require a framework decision that affects all UI work.
@@ -260,7 +291,6 @@ Risks:
 
 # Post-Launch Iteration Plan
 
-- Add historical charts if the live view proves stable.
 - Add interface selection and alert customization.
 - Add auto-start and silent background mode if users need it.
 - Expand platform support after Windows behavior is stable.

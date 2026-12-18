@@ -2,20 +2,45 @@
 
 ## Scope
 
-- Live network telemetry with CPU and memory monitoring.
-- Windows tray-based current status display.
-- Local config persistence and repeatable Windows build output.
+- Tray icon with live speed; its menu shows network, latency, CPU, memory and GPU.
+- Window with a live graph, history of up to 30 days, usage per app, alerts and system load.
+- Background service that records traffic per app and keeps history.
+- Pop-up when an app uses the network for the first time.
+
+## Use
+
+| Command | What it does |
+| --- | --- |
+| `usage_monitor` | Starts the tray. Starting it again opens the window. |
+| `usage_monitor install` | Installs or updates the background service. Needs an administrator. |
+| `usage_monitor uninstall` | Removes the service. Asks before deleting history. |
+| `usage_monitor demo` | Tray and window with made-up traffic. Needs no service. |
+
+The tray menu also installs and removes the service. Without the service the tray
+works, but there is no history, no usage per app and no alerts.
+
+Files:
+
+- Program of the service: `C:\Program Files\UsageMonitor`
+- History and service log: `C:\Program Files\UsageMonitor\data` (administrators only)
+- Settings: `%APPDATA%\usage_monitor\config.json`
+- Logs of the tray and window: `%LOCALAPPDATA%\usage_monitor`
 
 ## Known Limits
 
-- Tray shell visibility still needs a manual Windows desktop verification pass.
-- Historical charts and long-term trend reporting are not included yet.
-- Packet-loss probing is basic and may need refinement on unstable networks.
+- Everyone who signs in to this PC can see the traffic of all its apps.
+- The sum over all apps is a little lower than the adapter total, because packet
+  headers and resent data are not counted.
+- When the PC is very busy, Windows can drop trace events. That traffic is missing
+  from the history without a notice.
+- VPN traffic shows up under the app and again under the VPN program.
+- An app that updates into a new folder counts as a new app and raises an alert.
+- The window needs the Microsoft Edge WebView2 Runtime, which is part of Windows 11.
+- Packet loss is measured with connection attempts, not with ping.
 
 ## Rollback Guidance
 
-If a build or runtime regression appears:
-
-1. Keep the last known-good `dist\usage_monitor.exe`.
-2. Restore the previous `config.json` from the user's config directory if the new build changes behavior unexpectedly.
-3. Rebuild with `build.ps1` only after the regression is isolated.
+1. Run `usage_monitor uninstall` and keep the history when asked.
+2. Start the earlier `usage_monitor.exe`. It reads the same `config.json`.
+3. A damaged `config.json` is kept as `config.json.damaged`, a damaged `history.db`
+   as `history.db.damaged-` and the date.
