@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 
 	"usage_monitor/internal/interfaces/pipeapi"
 )
@@ -46,7 +47,7 @@ func TestRoundTrip(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"version":1,"problem":"p"}`)
 	})
-	client := New(pipe)
+	client := NewUnchecked(pipe)
 
 	status, err := client.Status(t.Context())
 	if err != nil || status.Version != 1 || status.Problem != "p" {
@@ -70,7 +71,7 @@ func TestErrorsAreClear(t *testing.T) {
 			fmt.Fprint(w, "not json")
 		}
 	})
-	client := New(pipe)
+	client := NewUnchecked(pipe)
 	for path, want := range map[string]string{
 		"/v1/explained": "from must be before to",
 		"/v1/broken":    "500",
@@ -105,7 +106,7 @@ func TestServerStopsWithAnIdleClientConnected(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer silent.Close()
-	if _, err := New(pipe).Status(ctx); err != nil {
+	if _, err := NewUnchecked(pipe).Status(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,5 +118,19 @@ func TestServerStopsWithAnIdleClientConnected(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the server did not stop")
+	}
+}
+
+func TestPipeOfAnotherProgramIsRefused(t *testing.T) {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("pipes made here may belong to the administrators; run this without elevation")
+	}
+	asked := false
+	pipe := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = true
+		fmt.Fprint(w, `[{"id":5,"app":{"id":"a","name":"Fake"},"time":1}]`)
+	})
+	if alerts, err := New(pipe).Alerts(t.Context(), 0, 1); !errors.Is(err, ErrImpostor) || asked {
+		t.Fatalf("got %+v, %v; want ErrImpostor before anything is asked", alerts, err)
 	}
 }

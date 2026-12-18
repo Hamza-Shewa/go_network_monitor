@@ -24,6 +24,9 @@ const (
 	defaultAlerts = 100
 	maxAlerts     = 1000
 	maxAppID      = 32 << 10 // the longest path Windows allows
+	// maxQueries is how many questions about history run at once. More wait, so
+	// that a program that asks without end cannot hold up the recording.
+	maxQueries = 4
 )
 
 // Queries is what the service can answer.
@@ -37,21 +40,36 @@ type Queries interface {
 
 // NewHandler serves queries. It only accepts GET.
 func NewHandler(queries Queries) http.Handler {
-	h := handler{queries}
+	h := handler{queries, make(chan struct{}, maxQueries)}
 	mux := http.NewServeMux()
 	for path, answer := range map[string]answerFunc{
 		protocol.PathStatus: h.status,
 		protocol.PathLive:   h.live,
-		protocol.PathApps:   h.apps,
-		protocol.PathSeries: h.series,
-		protocol.PathAlerts: h.alerts,
+		protocol.PathApps:   h.limited(h.apps),
+		protocol.PathSeries: h.limited(h.series),
+		protocol.PathAlerts: h.limited(h.alerts),
 	} {
 		mux.Handle("GET "+path, answer)
 	}
 	return mux
 }
 
-type handler struct{ queries Queries }
+type handler struct {
+	queries Queries
+	running chan struct{} // one element per running query
+}
+
+func (h handler) limited(answer answerFunc) answerFunc {
+	return func(ctx context.Context, query url.Values) (any, error) {
+		select {
+		case h.running <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		defer func() { <-h.running }()
+		return answer(ctx, query)
+	}
+}
 
 // badRequest is a mistake by the caller, described for the caller.
 type badRequest string

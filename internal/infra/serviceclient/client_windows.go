@@ -22,6 +22,9 @@ import (
 // not installed.
 var ErrNotRunning = errors.New("the background service is not running")
 
+// ErrImpostor means that another program answers on the service's pipe.
+var ErrImpostor = errors.New("another program uses the name of the background service; restart the PC, then repair the service")
+
 const (
 	// pipeRights is exactly what the pipe grants to normal users. Asking for the
 	// usual GENERIC_WRITE would include creating pipe instances and be refused.
@@ -35,8 +38,24 @@ type Client struct {
 	http *http.Client
 }
 
-// New returns a client for the named pipe. It connects when first used.
+// New returns a client for the service's pipe. It connects when first used.
+//
+// While the service is stopped, any program could create a pipe of that name and
+// make up traffic and alerts. So the pipe must belong to the system or to the
+// administrators, which only they can arrange.
 func New(pipe string) *Client {
+	return newClient(pipe, func(owner *windows.SID) bool {
+		return owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+	})
+}
+
+// NewUnchecked returns a client that does not care who owns the pipe, for the
+// demo and tests.
+func NewUnchecked(pipe string) *Client {
+	return newClient(pipe, func(*windows.SID) bool { return true })
+}
+
+func newClient(pipe string, trusted func(owner *windows.SID) bool) *Client {
 	return &Client{http: &http.Client{
 		Timeout: requestTimeout,
 		Transport: &http.Transport{
@@ -45,12 +64,38 @@ func New(pipe string) *Client {
 				if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 					return nil, ErrNotRunning
 				}
-				return conn, err
+				if err != nil {
+					return nil, err
+				}
+				if err := checkOwner(conn, trusted); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				return conn, nil
 			},
 			MaxIdleConns:    2,
 			IdleConnTimeout: 30 * time.Second,
 		},
 	}}
+}
+
+func checkOwner(conn net.Conn, trusted func(owner *windows.SID) bool) error {
+	pipe, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return errors.New("cannot check who owns the pipe")
+	}
+	info, err := windows.GetSecurityInfo(windows.Handle(pipe.Fd()), windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read owner of the pipe: %w", err)
+	}
+	owner, _, err := info.Owner()
+	if err != nil {
+		return fmt.Errorf("read owner of the pipe: %w", err)
+	}
+	if !trusted(owner) {
+		return ErrImpostor
+	}
+	return nil
 }
 
 // Get returns the service's answer to a path from package protocol.
@@ -64,8 +109,10 @@ func (c *Client) Get(ctx context.Context, pathAndQuery string) (json.RawMessage,
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		if errors.Is(err, ErrNotRunning) {
-			return nil, ErrNotRunning
+		for _, known := range []error{ErrNotRunning, ErrImpostor} {
+			if errors.Is(err, known) {
+				return nil, known // without the details of the request
+			}
 		}
 		return nil, fmt.Errorf("ask the background service: %w", err)
 	}
