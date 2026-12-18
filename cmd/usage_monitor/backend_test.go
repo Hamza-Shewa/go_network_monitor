@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 
 	"usage_monitor/internal/domain/traffic"
 	"usage_monitor/internal/infra/serviceclient"
@@ -106,6 +108,7 @@ func TestDamagedHistoryIsReplaced(t *testing.T) {
 	}
 
 	const pageSize = 4096
+	replaced := 0
 	for page := range 10 {
 		t.Run(fmt.Sprintf("page %d", page+1), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "history.db")
@@ -151,8 +154,16 @@ func TestDamagedHistoryIsReplaced(t *testing.T) {
 			if page == 0 && len(copies) != 1 {
 				t.Fatal("the damaged file was not kept")
 			}
-			t.Logf("%d runs, kept %d damaged copies", runs, len(copies))
+			if runs == 2 && len(copies) != 1 {
+				t.Errorf("recording started again, but kept %d damaged files", len(copies))
+			}
+			replaced += runs - 1
 		})
+	}
+	// Some pages are never read here, but damage that shows up while recording
+	// must be noticed on others.
+	if replaced < 3 {
+		t.Errorf("only %d of 10 damaged pages were noticed while recording", replaced)
 	}
 }
 
@@ -244,5 +255,42 @@ func TestSetAsideMovesTheWriteAheadFilesToo(t *testing.T) {
 		if data, _ := os.ReadFile(moved[0]); string(data) != "content"+suffix {
 			t.Errorf("%s holds %q", moved[0], data)
 		}
+	}
+}
+
+func TestPlantedLibrariesAreNotLoaded(t *testing.T) {
+	// A process cannot undo this, so it happens in one of its own.
+	if os.Getenv("USAGE_MONITOR_TEST_PLANTED") == "" {
+		folder := t.TempDir()
+		system, err := windows.GetSystemDirectory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		library, err := os.ReadFile(filepath.Join(system, "version.dll"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "usage_monitor_planted.dll"), library, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command := exec.Command(os.Args[0], "-test.run=^TestPlantedLibrariesAreNotLoaded$", "-test.v")
+		command.Dir = folder
+		command.Env = append(os.Environ(), "USAGE_MONITOR_TEST_PLANTED=1", "PATH="+folder)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	if library, err := windows.LoadLibrary("usage_monitor_planted.dll"); err != nil {
+		t.Fatalf("this test is of no use, the library cannot be loaded anyway: %v", err)
+	} else {
+		windows.FreeLibrary(library)
+	}
+	useSystemLibrariesOnly()
+	if _, err := windows.LoadLibrary("usage_monitor_planted.dll"); err == nil {
+		t.Fatal("loaded a library from the current folder")
+	}
+	if _, err := windows.LoadLibrary("version.dll"); err != nil {
+		t.Fatalf("system libraries must still load: %v", err)
 	}
 }

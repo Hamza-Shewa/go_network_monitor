@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"usage_monitor/internal/domain/telemetry"
 )
@@ -38,6 +39,8 @@ type Options struct {
 	Title  string
 	API    API
 	System SystemFunc
+	// SystemInterval is the time between two readings of System.
+	SystemInterval time.Duration
 	// StartTab is "graph", "apps", "alerts" or "system". Empty means "graph".
 	StartTab string
 	// DataDir is the folder where WebView2 keeps its own files.

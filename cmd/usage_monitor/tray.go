@@ -37,7 +37,7 @@ func trayOrWindow(ctx context.Context, demo bool, tray func(context.Context) err
 	}
 	defer release()
 	if !first {
-		return runWindow(ctx, "graph", demo)
+		return showWindow(ctx, "graph", demo)
 	}
 	return tray(ctx)
 }
@@ -114,16 +114,55 @@ func windowTitle(demo bool) string {
 	return window.DefaultTitle
 }
 
-func runWindow(ctx context.Context, tab string, demo bool) error {
-	first, release, err := onlyInstance(instanceName("window", demo))
-	if err != nil {
-		return err
+// showWindow runs the window, or brings the one that is open to the front. The
+// program has no console, so it says what went wrong.
+func showWindow(ctx context.Context, tab string, demo bool) error {
+	err := runOrShowWindow(ctx, tab, demo)
+	if err == nil {
+		return nil
 	}
-	defer release()
-	if !first {
-		return showOpenWindow(ctx, windowTitle(demo), tab)
+	if errors.Is(err, window.ErrRuntimeMissing) {
+		showMessage("The window needs the Microsoft Edge WebView2 Runtime, which is not installed.\n\nGet it from https://developer.microsoft.com/microsoft-edge/webview2/", windows.MB_ICONWARNING)
+	} else {
+		showMessage(fmt.Sprintf("The window had to close.\n\n%v\n\n%s", err, windowLogHint()), windows.MB_ICONERROR)
 	}
+	return explainedError{err}
+}
 
+func windowLogHint() string {
+	folder, err := userFolder()
+	if err != nil {
+		return ""
+	}
+	return "More may be in " + filepath.Join(folder, "window.log")
+}
+
+// runOrShowWindow tries for a while, because the open window may still be
+// starting, or may just be closing.
+func runOrShowWindow(ctx context.Context, tab string, demo bool) error {
+	for range 50 {
+		first, release, err := onlyInstance(instanceName("window", demo))
+		if err != nil {
+			return err
+		}
+		if first {
+			defer release()
+			return runWindow(ctx, tab, demo)
+		}
+		release()
+		if window.Show(windowTitle(demo), tab) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return errors.New("the window is already open but does not react")
+}
+
+func runWindow(ctx context.Context, tab string, demo bool) error {
 	folder, err := userFolder()
 	if err != nil {
 		return err
@@ -139,7 +178,12 @@ func runWindow(ctx context.Context, tab string, demo bool) error {
 	sampling := make(chan struct{})
 	go func() {
 		defer close(sampling)
+		logged := ""
 		_ = sampler.Run(ctx, func(sample telemetry.MetricSample) { latest.Store(&sample) }, func(err error) {
+			if err.Error() != logged { // it may fail the same way every second
+				logged = err.Error()
+				log.Printf("read system load: %v", err)
+			}
 			latest.Store(nil) // rather nothing than old numbers
 		})
 	}()
@@ -154,7 +198,7 @@ func runWindow(ctx context.Context, tab string, demo bool) error {
 	if demo {
 		client = serviceclient.NewUnchecked(demoPipe)
 	}
-	err = window.Run(ctx, window.Options{
+	return window.Run(ctx, window.Options{
 		API: serviceAPI{client},
 		System: func() (telemetry.MetricSample, bool) {
 			sample := latest.Load()
@@ -163,29 +207,11 @@ func runWindow(ctx context.Context, tab string, demo bool) error {
 			}
 			return *sample, true
 		},
-		Title:    windowTitle(demo),
-		StartTab: tab,
-		DataDir:  filepath.Join(folder, "webview2"),
+		SystemInterval: sampler.pollInterval,
+		Title:          windowTitle(demo),
+		StartTab:       tab,
+		DataDir:        filepath.Join(folder, "webview2"),
 	})
-	if errors.Is(err, window.ErrRuntimeMissing) {
-		showMessage("The window needs the Microsoft Edge WebView2 Runtime, which is not installed.\n\nGet it from https://developer.microsoft.com/microsoft-edge/webview2/", windows.MB_ICONWARNING)
-	}
-	return err
-}
-
-// showOpenWindow waits a little, because the window may just be opening.
-func showOpenWindow(ctx context.Context, title, tab string) error {
-	for range 50 {
-		if window.Show(title, tab) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	return errors.New("the window is already open but does not react")
 }
 
 // serviceAPI tells the page apart whether the service is missing or stopped.
@@ -234,8 +260,14 @@ func openWindow(tab string, demo bool) {
 		return
 	}
 	go func() {
-		if err := command.Wait(); err != nil {
-			log.Printf("window ended: %v (see window.log)", err)
+		err := command.Wait()
+		if err == nil {
+			return
+		}
+		log.Printf("window ended: %v (see window.log)", err)
+		if command.ProcessState.ExitCode() != exitExplained {
+			// It crashed, or the browser part ended it without a word.
+			showMessage("The window closed unexpectedly.\n\n"+windowLogHint(), windows.MB_ICONERROR)
 		}
 	}()
 }

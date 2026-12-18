@@ -71,7 +71,7 @@ func TestHandlePassesAnswersOn(t *testing.T) {
 			t.Error("the call has no time limit")
 		}
 		return json.RawMessage(`{"version":1}`), nil
-	}), nil)
+	}), nil, 0)
 	got := handle(t, bridge, `{"id":7,"method":"api","path":"/v1/status"}`)
 	if asked != "/v1/status" || got.ID != 7 || string(got.Result) != `{"version":1}` || got.Error != "" {
 		t.Errorf("asked %q, got %+v", asked, got)
@@ -92,7 +92,7 @@ func TestHandleReportsErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			bridge := NewBridge(apiFunc(func(context.Context, string) (json.RawMessage, error) { return tt.body, tt.err }), nil)
+			bridge := NewBridge(apiFunc(func(context.Context, string) (json.RawMessage, error) { return tt.body, tt.err }), nil, 0)
 			got := handle(t, bridge, tt.message)
 			if !strings.Contains(got.Error, tt.want) || got.Code != tt.code || got.Result != nil {
 				t.Errorf("got %+v, want error %q with code %q", got, tt.want, tt.code)
@@ -105,14 +105,14 @@ func TestHandleKeepsBadPathsFromTheService(t *testing.T) {
 	bridge := NewBridge(apiFunc(func(context.Context, string) (json.RawMessage, error) {
 		t.Error("the service was asked")
 		return nil, nil
-	}), nil)
+	}), nil, 0)
 	if got := handle(t, bridge, `{"id":1,"method":"api","path":"/v2/secrets"}`); !strings.Contains(got.Error, "not allowed") {
 		t.Errorf("got %+v", got)
 	}
 }
 
 func TestHandleIgnoresWhatIsNotARequest(t *testing.T) {
-	bridge := NewBridge(apiFunc(func(context.Context, string) (json.RawMessage, error) { return nil, nil }), nil)
+	bridge := NewBridge(apiFunc(func(context.Context, string) (json.RawMessage, error) { return nil, nil }), nil, 0)
 	for _, message := range []string{"", "hello", "[]", `{"method":"system"}`} {
 		if answer, ok := bridge.Handle(t.Context(), message); ok {
 			t.Errorf("%q was answered with %q", message, answer)
@@ -130,12 +130,12 @@ func TestSystemReading(t *testing.T) {
 		Probe: telemetry.ProbeMetrics{Target: "1.1.1.1:443", Available: true, Latency: 1500 * time.Microsecond, PacketLossPercent: 6},
 	}
 	ready := false
-	bridge := NewBridge(nil, func() (telemetry.MetricSample, bool) { return sample, ready })
+	bridge := NewBridge(nil, func() (telemetry.MetricSample, bool) { return sample, ready }, 2*time.Second)
 	if got := handle(t, bridge, `{"id":1,"method":"system"}`); got.Error != "" || string(got.Result) != "null" && got.Result != nil {
 		t.Errorf("without a reading got %+v, want null", got)
 	}
 	ready = true
-	want := `{"time":1234,"cpuPercent":12.5,"memoryUsed":1,"memoryTotal":2,"gpuAvailable":true,"gpuName":"Card","gpuPercent":3,"gpuMemoryUsed":4,"gpuMemoryTotal":5,"probe":{"target":"1.1.1.1:443","available":true,"latencyMs":1.5,"failedPercent":6}}`
+	want := `{"time":1234,"intervalMs":2000,"cpuPercent":12.5,"memoryUsed":1,"memoryTotal":2,"gpuAvailable":true,"gpuName":"Card","gpuPercent":3,"gpuMemoryUsed":4,"gpuMemoryTotal":5,"probe":{"target":"1.1.1.1:443","available":true,"latencyMs":1.5,"failedPercent":6}}`
 	if got := handle(t, bridge, `{"id":1,"method":"system"}`); string(got.Result) != want {
 		t.Errorf("got  %s\nwant %s", got.Result, want)
 	}

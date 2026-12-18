@@ -213,3 +213,38 @@ test("small graphs end at now and break at a pause", () => {
   assert.equal(logic.sparkline(samples, 100_000, 100_000, 100), "M60.00 0.00L61.00 0.00M100.00 100.00");
   assert.equal(logic.sparkline([], 0, 1, 1), "");
 });
+
+test("after the clock was set back, points from the future do not stop the graph", () => {
+  const point = (time, received) => ({ time, received, sent: 0 });
+  const merged = logic.mergeLive([], [point(3_600_000, 9), point(5_000, 1), point(6_000, 2)], 6_500);
+  assert.deepEqual(merged.map((p) => p.time), [5_000, 6_000]);
+});
+
+test("a reading is old only when several are missing", () => {
+  assert.equal(logic.quietAfter(1_000), 10_000);
+  assert.equal(logic.quietAfter(30_000), 90_000);
+  assert.equal(logic.quietAfter(undefined), 10_000);
+});
+
+test("small graphs stay lines when readings come slowly", () => {
+  const samples = [0, 15_000, 30_000].map((time) => ({ time, value: 50 }));
+  const lines = (interval) => logic.sparkline(samples, 30_000, 120_000, 100, interval).split("L").length - 1;
+  assert.equal(lines(15_000), 2);
+  assert.equal(lines(1_000), 0);
+});
+
+test("the notice says what is wrong, also above old numbers", () => {
+  const problem = (status) => logic.notice({ error: null, status }, "");
+  assert.equal(problem({}), null);
+  assert.match(problem({ problem: "Alerts are not being saved: disk full" }).title, /saved/);
+  assert.match(problem({ problem: "no rights", notRecording: true }).title, /not being recorded/);
+
+  const impostor = { error: new Error("another program uses the name of the background service"), status: null };
+  for (const since of ["", "10:00:05"]) {
+    const { detail } = logic.notice(impostor, since);
+    assert.ok(detail.includes("another program uses the name"), detail);
+    assert.equal(detail.includes("10:00:05"), since !== "");
+  }
+  const missing = { error: Object.assign(new Error("x"), { code: "not-installed" }), status: null };
+  assert.match(logic.notice(missing, "").title, /not installed/);
+});

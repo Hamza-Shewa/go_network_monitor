@@ -5,7 +5,7 @@
   const SVG = "http://www.w3.org/2000/svg";
   const NAMES = ["graph", "apps", "alerts", "system"];
   const ALERT_LIMIT = 200;
-  const QUIET_AFTER = 10_000; // a reading older than this is not live
+  const QUIET_AFTER = logic.quietAfter(); // traffic older than this is not live
 
   /* Text */
 
@@ -90,12 +90,12 @@
       }
       busy = true;
       again = false;
-      const began = Date.now();
+      const began = performance.now(); // not the clock, which can be set back
       try {
         await run();
       } finally {
         busy = false;
-        if (active) timer = setTimeout(tick, again ? 0 : Math.max(0, interval() - (Date.now() - began)));
+        if (active) timer = setTimeout(tick, again ? 0 : Math.max(0, interval() - (performance.now() - began)));
       }
     }
     return {
@@ -129,32 +129,9 @@
     views[active].render();
   }
 
-  function noticeText(view) {
-    const { error, status } = service;
-    if (error) {
-      const old = view.updated ? `The numbers below are from ${clockSeconds(view.updated)} and are not live.` : "";
-      if (error.code === "not-installed") {
-        return {
-          title: "The background service is not installed",
-          text: "It records which apps use the network. To install it, right-click the Usage Monitor icon near the clock and choose “Install background service”.",
-          detail: old,
-        };
-      }
-      return {
-        title: "Cannot reach the background service",
-        text: "New traffic may not be recorded. Trying again every few seconds. If this does not go away, right-click the Usage Monitor icon near the clock and choose “Repair background service”.",
-        detail: old || `Details: ${error.message}`,
-      };
-    }
-    if (status?.problem) {
-      return { title: "Traffic is not being recorded", text: status.problem, detail: "What was recorded earlier is still shown." };
-    }
-    return null;
-  }
-
   function renderNotice() {
     const view = views[active];
-    const notice = view.needsService ? noticeText(view) : null;
+    const notice = view.needsService ? logic.notice(service, view.updated ? clockSeconds(view.updated) : "") : null;
     // Without any data there is nothing to show but the notice.
     const full = service.error !== null && view.needsService && !view.updated;
     $("notice").classList.toggle("full", full);
@@ -242,9 +219,9 @@
       }, 3_000);
       try {
         const answer = await api(restart ? "/v1/live" : `/v1/live?after=${newest}`);
-        const points = answer.points ?? [];
+        const points = logic.mergeLive(restart ? [] : live.points, answer.points ?? [], Date.now());
         // Without newer points, keep the old ones on screen; they are marked old.
-        if (!restart || points.length) live.points = logic.mergeLive(restart ? [] : live.points, points);
+        if (points.length) live.points = points;
         live.apps = logic.rankLive(live.apps, answer.apps ?? []);
         live.loaded = true;
         live.failed = false;
@@ -311,10 +288,10 @@
         return;
       }
       const quiet = Math.abs(Date.now() - newest.time) > QUIET_AFTER;
-      const stale = live.failed || live.slow || quiet || Boolean(service.status?.problem);
+      const stale = live.failed || live.slow || quiet || Boolean(service.status?.notRecording);
       setStale(stale);
       setFigures(LIVE_LABELS, [logic.rate(newest.received * 8), logic.rate(newest.sent * 8)]);
-      const explained = service.error || service.status?.problem; // by the notice
+      const explained = service.error || service.status?.notRecording; // by the notice
       message("graph-message", quiet && !explained ? `No new readings since ${clockSeconds(newest.time)}.` : "");
       chart.show({
         bars: false,
@@ -666,7 +643,7 @@
         setText(value, text);
         setText(detail, note);
         const samples = history.map((r) => ({ time: r.time, value: pick(r) }));
-        const path = logic.sparkline(samples, reading.time, SPAN, highest ?? 100);
+        const path = logic.sparkline(samples, reading.time, SPAN, highest ?? 100, reading.intervalMs);
         line.setAttribute("d", path);
         spark.toggleAttribute("hidden", !path);
       };
@@ -699,7 +676,7 @@
       $("system-tiles").hidden = !reading;
       message("system-message", reading ? "" : loaded ? "Waiting for the first reading." : "Loading…", !loaded);
       if (!reading) return;
-      const old = missing || Math.abs(Date.now() - reading.time) > QUIET_AFTER;
+      const old = missing || Math.abs(Date.now() - reading.time) > logic.quietAfter(reading.intervalMs);
       $("system-tiles").classList.toggle("stale", old);
       setText($("system-intro"), old ? `No new readings since ${clockSeconds(reading.time)}.` : "The graphs show the last 2 minutes.");
 
@@ -716,11 +693,12 @@
       }
 
       const now = latency(reading);
-      const target = probe.target ? `Connecting to ${probe.target}` : "";
+      const target = `Connecting to ${probe.target}`;
+      const unknown = probe.target ? "Not measured yet" : "Off: the address in the config file is not valid";
       const slowest = Math.max(50, ...history.map((r) => latency(r) ?? 0));
       tiles.latency(!probe.available ? "–" : now === null ? "No answer" : `${now < 10 ? now.toFixed(1) : Math.round(now)} ms`,
-        probe.available ? target : "Not measured yet", latency, slowest);
-      tiles.failed(probe.available ? round(probe.failedPercent) : "–", probe.available ? "Of the latest checks" : "Not measured yet",
+        probe.available ? target : unknown, latency, slowest);
+      tiles.failed(probe.available ? round(probe.failedPercent) : "–", probe.available ? "Of the latest checks" : unknown,
         (r) => (r.probe.available ? r.probe.failedPercent : null));
     }
 

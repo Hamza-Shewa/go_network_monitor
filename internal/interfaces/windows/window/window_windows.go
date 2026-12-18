@@ -148,6 +148,8 @@ type host struct {
 	handlers  []*comHandler
 	navigated bool
 	hidden    bool
+	listening bool   // the page asked for something, so it runs
+	wantedTab string // to open once it does
 	icons     []windows.Handle
 	brush     uintptr
 	err       error
@@ -216,7 +218,7 @@ func runWindow(ctx context.Context, options Options, page string) (err error) {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	h := &host{options: options, bridge: NewBridge(options.API, options.System), ctx: ctx}
+	h := &host{options: options, bridge: NewBridge(options.API, options.System, options.SystemInterval), ctx: ctx}
 	thread := windows.GetCurrentThreadId()
 	hosts.Store(thread, h)
 	defer hosts.Delete(thread)
@@ -439,6 +441,7 @@ func (h *host) logError(err error) {
 // onMessage runs on the window's thread. The service may be slow, so each call
 // gets its own goroutine and only the answer comes back here.
 func (h *host) onMessage(text string) {
+	h.pageListens()
 	go func() {
 		answer, ok := h.bridge.Handle(h.ctx, text)
 		if !ok {

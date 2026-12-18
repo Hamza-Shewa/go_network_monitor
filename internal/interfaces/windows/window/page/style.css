@@ -109,7 +109,7 @@ main { flex: 1; min-block-size: 0; display: flex; flex-direction: column; paddin
 .loading { animation: appear 0s 300ms both; }
 @keyframes appear { from { visibility: hidden; } to { visibility: visible; } }
 /* Old numbers, or the previous period while the next one loads. */
-.stale { opacity: 0.45; }
+.stale { opacity: 0.7; }
 .figures, .chart, #graph-apps, #apps-table, .tiles { transition: opacity 150ms; }
 
 /* Notice: a strip above old data, or the whole view when there is no data. */

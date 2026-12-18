@@ -23,20 +23,44 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"golang.org/x/sys/windows"
+
 	"usage_monitor/internal/infra/logfile"
 	"usage_monitor/internal/infra/winsvc"
 )
 
-const maxLogBytes = 1 << 20
+const (
+	maxLogBytes = 1 << 20
+	// exitExplained tells the tray that the user already knows what went wrong.
+	exitExplained = 3
+)
+
+// explainedError was already shown to the user.
+type explainedError struct{ error }
+
+func (e explainedError) Unwrap() error { return e.error }
 
 func main() {
+	useSystemLibrariesOnly()
 	mode, args := "tray", []string(nil)
 	if len(os.Args) > 1 {
 		mode, args = os.Args[1], os.Args[2:]
 	}
 	if err := run(mode, args); err != nil {
 		log.Printf("%s: %v", mode, err)
+		if errors.As(err, new(explainedError)) {
+			os.Exit(exitExplained)
+		}
 		os.Exit(1)
+	}
+}
+
+// useSystemLibrariesOnly stops Windows from looking for libraries next to the
+// program, in the current folder and in PATH. Anyone could put one there, such as
+// in Downloads, and it would run as this program.
+func useSystemLibrariesOnly() {
+	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
+		log.Printf("limit where libraries come from: %v", err)
 	}
 }
 
@@ -62,7 +86,7 @@ func run(mode string, args []string) error {
 			return err
 		}
 		defer logToUserFile("window.log")()
-		return logged(runWindow(ctx, *tab, *demo))
+		return logged(showWindow(ctx, *tab, *demo))
 	case winsvc.ServiceCommand:
 		return runService()
 	case "install":

@@ -60,11 +60,12 @@ func showWindow(ctx context.Context, state, tab string) error {
 		return err
 	}
 	return window.Run(ctx, window.Options{
-		API:      service,
-		System:   service.System,
-		StartTab: tab,
-		DataDir:  filepath.Join(os.TempDir(), "usage_monitor_preview"),
-		Debug:    true,
+		API:            service,
+		System:         service.System,
+		SystemInterval: time.Second,
+		StartTab:       tab,
+		DataDir:        filepath.Join(os.TempDir(), "usage_monitor_preview"),
+		Debug:          true,
 	})
 }
 
@@ -114,7 +115,7 @@ func newHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		answer, ok := window.NewBridge(service, service.System).Handle(r.Context(), string(body))
+		answer, ok := window.NewBridge(service, service.System, time.Second).Handle(r.Context(), string(body))
 		if !ok {
 			http.Error(w, "not a request", http.StatusBadRequest)
 			return

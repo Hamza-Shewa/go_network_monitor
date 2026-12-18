@@ -215,3 +215,19 @@ func TestShowSwitchesTheOpenWindowToATab(t *testing.T) {
 	}
 	waitFor(t, "the Alerts tab", events, "/v1/alerts", 10*time.Second)
 }
+
+func TestShowWorksWhileTheWindowIsStillStarting(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	events := make(chan string, 1000)
+	done := openTestWindow(ctx, t, apiFunc(func(_ context.Context, path string) (json.RawMessage, error) {
+		events <- path
+		return json.RawMessage(`[]`), nil
+	}), nil)
+	defer func() { cancel(); <-done }()
+	for start := time.Now(); !Show(testTitle, "alerts"); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the window did not open")
+		}
+	}
+	waitFor(t, "the Alerts tab", events, "/v1/alerts", 30*time.Second)
+}

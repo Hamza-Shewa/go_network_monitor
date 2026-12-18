@@ -1,12 +1,15 @@
 package window
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func builtPage(t *testing.T) string {
@@ -150,5 +153,18 @@ func TestFrameHasThePageColour(t *testing.T) {
 		if got := fmt.Sprintf("%02x%02x%02x", c.red, c.green, c.blue); got != found[i][1] {
 			t.Errorf("frame is #%s, page is #%s", got, found[i][1])
 		}
+	}
+}
+
+// TestPageLogic runs the tests of logic.js, which need Node.
+func TestPageLogic(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is not installed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, node, "--test", "page/logic.test.js").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }

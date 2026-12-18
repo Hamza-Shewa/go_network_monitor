@@ -18,12 +18,13 @@ const callTimeout = 15 * time.Second
 
 // Bridge answers the page. It is the only way from the page into the program.
 type Bridge struct {
-	api    API
-	system SystemFunc
+	api      API
+	system   SystemFunc
+	interval time.Duration // between two readings of system
 }
 
-func NewBridge(api API, system SystemFunc) *Bridge {
-	return &Bridge{api: api, system: system}
+func NewBridge(api API, system SystemFunc, interval time.Duration) *Bridge {
+	return &Bridge{api: api, system: system, interval: interval}
 }
 
 type request struct {
@@ -97,6 +98,7 @@ func checkPath(pathAndQuery string) error {
 // systemView is telemetry.MetricSample as the page reads it.
 type systemView struct {
 	Time           int64     `json:"time"`
+	IntervalMs     int64     `json:"intervalMs"` // until the next reading
 	CPUPercent     float64   `json:"cpuPercent"`
 	MemoryUsed     uint64    `json:"memoryUsed"`
 	MemoryTotal    uint64    `json:"memoryTotal"`
@@ -125,7 +127,9 @@ func (b *Bridge) systemView() *systemView {
 	if !ok {
 		return nil
 	}
-	return newSystemView(sample)
+	view := newSystemView(sample)
+	view.IntervalMs = b.interval.Milliseconds()
+	return view
 }
 
 func newSystemView(sample telemetry.MetricSample) *systemView {

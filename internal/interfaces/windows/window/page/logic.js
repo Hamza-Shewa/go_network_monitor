@@ -109,11 +109,12 @@ const logic = (() => {
   /* Live */
 
   // mergeLive adds fresh points, where a newer copy of the same second wins, and
-  // drops what is older than the graph.
-  function mergeLive(points, fresh) {
+  // drops what is older than the graph. Points after now are from before the clock
+  // was set back, and would hide the new ones.
+  function mergeLive(points, fresh, now = Infinity) {
     const byTime = new Map(points.map((p) => [p.time, p]));
     for (const p of fresh) byTime.set(p.time, p);
-    const merged = [...byTime.values()].sort((a, b) => a.time - b.time);
+    const merged = [...byTime.values()].filter((p) => p.time <= now + SECOND).sort((a, b) => a.time - b.time);
     const newest = merged.length ? merged[merged.length - 1].time : 0;
     return merged.filter((p) => p.time > newest - LIVE_WINDOW);
   }
@@ -224,22 +225,54 @@ const logic = (() => {
   }
 
   // sparkline returns the SVG path, in a square of 100 by 100, of samples that
-  // end at now. A pause in the samples becomes a gap.
-  function sparkline(samples, now, span, highest) {
+  // end at now and come every interval. A pause in the samples becomes a gap.
+  function sparkline(samples, now, span, highest, interval = SECOND) {
+    const pause = Math.max(5 * SECOND, 2.5 * interval);
     let path = "";
     let previous = -Infinity;
     for (const { time, value } of samples) {
       if (time <= now - span || value === null) continue;
       const x = 100 - ((now - time) / span) * 100;
       const y = 100 - (Math.min(value, highest) / highest) * 100;
-      path += `${time - previous > 5 * SECOND ? "M" : "L"}${x.toFixed(2)} ${y.toFixed(2)}`;
+      path += `${time - previous > pause ? "M" : "L"}${x.toFixed(2)} ${y.toFixed(2)}`;
       previous = time;
     }
     return path;
   }
 
+  // quietAfter returns the age at which a reading that comes every interval is old.
+  function quietAfter(interval = 0) {
+    return Math.max(10 * SECOND, 3 * interval);
+  }
+
+  // notice explains what is wrong with the service, or returns null. since is the
+  // time of the numbers on screen, or empty when there are none.
+  function notice({ error, status }, since) {
+    const old = since ? `The numbers below are from ${since} and are not live.` : "";
+    if (error?.code === "not-installed") {
+      return {
+        title: "The background service is not installed",
+        text: "It records which apps use the network. To install it, right-click the Usage Monitor icon near the clock and choose “Install background service”.",
+        detail: old,
+      };
+    }
+    if (error) {
+      return {
+        title: "Cannot reach the background service",
+        text: "New traffic may not be recorded. Trying again every few seconds. If this does not go away, right-click the Usage Monitor icon near the clock and choose “Repair background service”.",
+        detail: `${old} Details: ${error.message}`.trim(),
+      };
+    }
+    if (!status?.problem) return null;
+    return {
+      title: status.notRecording ? "Traffic is not being recorded" : "Not everything is being saved",
+      text: status.problem,
+      detail: "What was recorded earlier is still shown.",
+    };
+  }
+
   return {
-    LIVE_WINDOW, rate, bytes, percent, startOfDay, period, days, buckets, total, mergeLive, liveColumns,
+    quietAfter, notice, LIVE_WINDOW, rate, bytes, percent, startOfDay, period, days, buckets, total, mergeLive, liveColumns,
     rankLive, sortApps, alertDays, niceCeil, valueRange, timeTicks, sparkline,
   };
 })();

@@ -11,6 +11,7 @@ import (
 var (
 	procFindWindow = moduser32.NewProc("FindWindowW")
 	procIsIconic   = moduser32.NewProc("IsIconic")
+	procIsVisible  = moduser32.NewProc("IsWindowVisible")
 )
 
 const (
@@ -29,6 +30,10 @@ func Show(title, tab string) bool {
 	if window == 0 {
 		return false
 	}
+	// A window that is closing is hidden first.
+	if visible, _, _ := procIsVisible.Call(window); visible == 0 {
+		return false
+	}
 	if minimized, _, _ := procIsIconic.Call(window); minimized != 0 {
 		procShowWindow.Call(window, swRestore)
 	}
@@ -39,15 +44,35 @@ func Show(title, tab string) bool {
 	return true
 }
 
-// showTab tells the page which tab to open. Any program may send the message, so
-// the position is checked.
+// showTab tells the page which tab to open, or remembers it until the page listens.
+// Any program may send the message, so the position is checked.
 func (h *host) showTab(index uintptr) {
-	if h.webview == nil || index >= uintptr(len(tabs)) {
+	if index >= uintptr(len(tabs)) {
 		return
 	}
-	message, err := json.Marshal(map[string]string{"tab": tabs[index]})
-	if err != nil {
+	if !h.listening {
+		h.wantedTab = tabs[index]
 		return
 	}
-	h.logError(h.send(string(message)))
+	h.openTab(tabs[index])
+}
+
+func (h *host) openTab(tab string) {
+	message, err := json.Marshal(map[string]string{"tab": tab})
+	if err == nil {
+		err = h.send(string(message))
+	}
+	h.logError(err)
+}
+
+// pageListens is called for every message of the page. The first one shows that
+// its scripts run.
+func (h *host) pageListens() {
+	if h.listening {
+		return
+	}
+	h.listening = true
+	if h.wantedTab != "" {
+		h.openTab(h.wantedTab)
+	}
 }
