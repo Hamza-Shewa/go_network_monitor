@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -13,7 +14,13 @@ type Config struct {
 	PollInterval         time.Duration
 	ConfigPath           string
 	CreatedDefaultConfig bool
+	// DamagedCopy is where an unreadable config was kept before it was replaced
+	// with defaults. Empty when the config was fine.
+	DamagedCopy string
 }
+
+// errDamaged means the file was read but does not hold a valid config.
+var errDamaged = errors.New("damaged config")
 
 type fileConfig struct {
 	ProbeTarget         string `json:"probeTarget"`
@@ -50,11 +57,19 @@ func LoadOrCreate(path string) (Config, error) {
 		loaded.ConfigPath = path
 		return loaded, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+
+	defaults := Default()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, errDamaged):
+		defaults.DamagedCopy = path + ".damaged"
+		if err := os.Rename(path, defaults.DamagedCopy); err != nil {
+			return Config{}, fmt.Errorf("keep damaged config: %w", err)
+		}
+	default:
 		return Config{}, err
 	}
 
-	defaults := Default()
 	defaults.ConfigPath = path
 	defaults.CreatedDefaultConfig = true
 	if err := Save(path, defaults); err != nil {
@@ -72,7 +87,7 @@ func Load(path string) (Config, error) {
 
 	var file fileConfig
 	if err := json.Unmarshal(data, &file); err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("%w: %w", errDamaged, err)
 	}
 
 	loaded := Default()
