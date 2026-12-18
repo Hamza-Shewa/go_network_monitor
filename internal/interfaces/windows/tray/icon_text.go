@@ -2,7 +2,6 @@ package tray
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -202,21 +201,21 @@ var hugeFont = map[rune][]string{
 		"##   ## ",
 		"##   ## ",
 	},
-	'B': {
-		"######  ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"######  ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"##   ## ",
-		"######  ",
+	'G': {
+		"  ##### ",
+		" ##   ##",
+		"##      ",
+		"##      ",
+		"##      ",
+		"##      ",
+		"##  ####",
+		"##  ####",
+		"##    ##",
+		"##    ##",
+		"##    ##",
+		"##    ##",
+		" ##   ##",
+		"  ##### ",
 	},
 	'.': {
 		"        ",
@@ -232,6 +231,22 @@ var hugeFont = map[rune][]string{
 		"        ",
 		"  ####  ",
 		"  ####  ",
+		"        ",
+	},
+	'-': {
+		"        ",
+		"        ",
+		"        ",
+		"        ",
+		"        ",
+		"        ",
+		" ###### ",
+		" ###### ",
+		"        ",
+		"        ",
+		"        ",
+		"        ",
+		"        ",
 		"        ",
 	},
 	' ': {
@@ -279,31 +294,40 @@ func drawHugeText(img *image.RGBA, x, y int, text string, col color.Color) {
 	}
 }
 
-func formatSpeedHuge(bytesPerSec float64) string {
-	mbps := bytesToMbps(bytesPerSec)
-	if mbps >= 100 {
-		return fmt.Sprintf("%.0fM", mbps)
+// formatSpeed writes a speed in at most four characters, the width of the icon.
+func formatSpeed(bytesPerSec float64) string {
+	value := bytesPerSec * 8 / 1000
+	for _, unit := range []string{"K", "M"} {
+		if text, ok := formatThreeDigits(value); ok {
+			if text == "0" {
+				return text
+			}
+			return text + unit
+		}
+		value /= 1000
 	}
-	if mbps >= 10 {
-		return fmt.Sprintf("%.0fM", mbps)
+	text, ok := formatThreeDigits(value)
+	if !ok {
+		text = "999"
 	}
-	if mbps > 1.0 {
-		return fmt.Sprintf("%.1fM", mbps)
-	}
-	kbps := (bytesPerSec * 8) / 1024
-	if kbps >= 100 {
-		return fmt.Sprintf("%.0fK", kbps)
-	}
-	if kbps >= 10 {
-		return fmt.Sprintf("%.0fK", kbps)
-	}
-	if kbps > 1.0 {
-		return fmt.Sprintf("%.1fK", kbps)
-	}
-	return "0"
+	return text + "G"
 }
 
-func alignTextHugeX(text string) int {
+// formatThreeDigits reports false when value needs the next larger unit. The
+// limits are where rounding would add a digit.
+func formatThreeDigits(value float64) (string, bool) {
+	switch {
+	case value < 0.95:
+		return "0", true
+	case value < 9.95:
+		return fmt.Sprintf("%.1f", value), true
+	case value < 999.5:
+		return fmt.Sprintf("%.0f", value), true
+	}
+	return "", false
+}
+
+func textWidth(text string) int {
 	w := 0
 	for _, ch := range text {
 		if ch == '.' {
@@ -313,36 +337,31 @@ func alignTextHugeX(text string) int {
 			w += width - 1
 		}
 	}
-	w--
-	if w < 0 {
-		w = 0
-	}
-	if 32 > w {
-		return (32 - w) / 2
-	}
-	return 0
+	return max(w-1, 0)
 }
 
-func drawSpeedIcon(dl, ul float64) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
-	dlText := formatSpeedHuge(dl)
-	ulText := formatSpeedHuge(ul)
-	dlX, ulX := alignTextHugeX(dlText), alignTextHugeX(ulText)
+type iconColors struct {
+	download color.RGBA
+	upload   color.RGBA
+}
 
-	// Height is 14. 2px gap. Y=0 and Y=16. Takes up 30px vertically.
-	drawHugeText(img, dlX, 0, dlText, color.RGBA{50, 255, 50, 255})
-	drawHugeText(img, ulX, 17, ulText, color.RGBA{255, 100, 100, 255})
+// The taskbar can be dark or light; each set keeps the digits readable on it.
+var (
+	darkTaskbarColors  = iconColors{download: color.RGBA{50, 255, 50, 255}, upload: color.RGBA{255, 100, 100, 255}}
+	lightTaskbarColors = iconColors{download: color.RGBA{0, 110, 0, 255}, upload: color.RGBA{190, 0, 0, 255}}
+)
+
+const iconSize = 32
+
+// drawSpeedIcon returns a PNG with the download speed above the upload speed.
+func drawSpeedIcon(download, upload string, colors iconColors) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
+
+	// Each line is 14 pixels high.
+	drawHugeText(img, max((iconSize-textWidth(download))/2, 0), 0, download, colors.download)
+	drawHugeText(img, max((iconSize-textWidth(upload))/2, 0), 17, upload, colors.upload)
 
 	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	pngBytes := buf.Bytes()
-
-	var out bytes.Buffer
-	out.Write([]byte{0, 0, 1, 0, 1, 0, 32, 32, 0, 0})
-	_ = binary.Write(&out, binary.LittleEndian, uint16(1))
-	_ = binary.Write(&out, binary.LittleEndian, uint16(32))
-	_ = binary.Write(&out, binary.LittleEndian, uint32(len(pngBytes)))
-	_ = binary.Write(&out, binary.LittleEndian, uint32(22))
-	out.Write(pngBytes)
-	return out.Bytes()
+	_ = png.Encode(&buf, img) // writing to memory cannot fail
+	return buf.Bytes()
 }
