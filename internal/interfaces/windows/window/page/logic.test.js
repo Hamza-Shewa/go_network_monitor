@@ -248,3 +248,12 @@ test("the notice says what is wrong, also above old numbers", () => {
   const missing = { error: Object.assign(new Error("x"), { code: "not-installed" }), status: null };
   assert.match(logic.notice(missing, "").title, /not installed/);
 });
+
+test("the live list takes over a better name once it is known", () => {
+  const usage = (name, received) => ({ app: { id: "x", name }, received, sent: 0 });
+  let list = logic.rankLive([], [usage("msedgewebview2", 5_000)]);
+  list = logic.rankLive(list, [usage("Microsoft Edge WebView2", 5_000)]);
+  assert.equal(list[0].app.name, "Microsoft Edge WebView2");
+  list = logic.rankLive(list, []); // a quiet second
+  assert.equal(list[0].app.name, "Microsoft Edge WebView2");
+});

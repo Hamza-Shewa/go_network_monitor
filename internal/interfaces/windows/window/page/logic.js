@@ -144,9 +144,9 @@ const logic = (() => {
   function rankLive(previous, apps) {
     const now = new Map(apps.map((usage) => [usage.app.id, usage]));
     const ranked = previous.map((old) => {
-      const { received, sent } = now.get(old.app.id) ?? { received: 0, sent: 0 };
+      const { app, received, sent } = now.get(old.app.id) ?? { app: old.app, received: 0, sent: 0 };
       now.delete(old.app.id);
-      return { app: old.app, received, sent, score: old.score * 0.85 + received + sent };
+      return { app, received, sent, score: old.score * 0.85 + received + sent };
     });
     for (const usage of now.values()) ranked.push({ ...usage, score: usage.received + usage.sent });
     return ranked.filter((a) => a.score >= 100).sort((a, b) => b.score - a.score || compareText(a.app.id, b.app.id));
