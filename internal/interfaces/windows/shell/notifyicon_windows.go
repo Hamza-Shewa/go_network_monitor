@@ -275,6 +275,9 @@ func (n *NotifyIcon) windowProc(window windows.HWND, msg uint32, wParam, lParam 
 		procPostQuitMessage.Call(0)
 		return 0
 	case n.taskbarCreated:
+		// The icon still exists when only the display scaling changed, and then
+		// cannot be added again.
+		procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&n.data)))
 		n.added = false
 		n.add()
 		return 0

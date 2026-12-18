@@ -190,6 +190,10 @@ type comObject struct {
 	vtbl *[16]uintptr
 }
 
+// uintptrescapes keeps the addresses in args valid: a growing stack moves the
+// variables on it, also in the middle of a call.
+//
+//go:uintptrescapes
 func (o *comObject) call(method int, args ...uintptr) uint32 {
 	result, _, _ := syscall.SyscallN(o.vtbl[method], append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)...)
 	return uint32(result)

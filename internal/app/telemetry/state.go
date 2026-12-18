@@ -35,6 +35,13 @@ func DefaultThresholds() Thresholds {
 	}
 }
 
+// ForPollInterval adapts the thresholds to how often samples arrive. A state is
+// only stale when several in a row are missing.
+func (t Thresholds) ForPollInterval(interval time.Duration) Thresholds {
+	t.StaleAfter = max(t.StaleAfter, 3*interval)
+	return t
+}
+
 type State struct {
 	Timestamp             time.Time
 	CPUPercent            float64

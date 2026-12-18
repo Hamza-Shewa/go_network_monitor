@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +152,20 @@ func TestLatencyUnavailableWhenAllRecentProbesFailed(t *testing.T) {
 
 	if state.LatencyAvailable || state.Status != HealthWarning {
 		t.Fatalf("available=%v status=%s, want no latency and a warning", state.LatencyAvailable, state.Status)
+	}
+}
+
+func TestSlowPollingIsNotStaleBetweenSamples(t *testing.T) {
+	now := time.Now()
+	a := NewAggregator(DefaultThresholds().ForPollInterval(30 * time.Second))
+	a.Build(telemetry.MetricSample{Timestamp: now}, now)
+	for after, stale := range map[time.Duration]bool{31 * time.Second: false, 91 * time.Second: true} {
+		state, _ := a.Current(now.Add(after))
+		if got := slices.Contains(state.Reasons, staleReason); got != stale {
+			t.Errorf("stale after %s = %v, want %v", after, got, stale)
+		}
+	}
+	if got := DefaultThresholds().ForPollInterval(time.Second).StaleAfter; got != 10*time.Second {
+		t.Errorf("stale after %s with fast polling, want 10s", got)
 	}
 }

@@ -119,3 +119,32 @@ func TestCopyUTF16CutsAtWholeCharacters(t *testing.T) {
 		t.Fatalf("got %q, want the old text cleared", got)
 	}
 }
+
+// Windows also announces the taskbar when display scaling changes. The icon
+// then still exists and cannot be added a second time.
+func TestIconStaysLiveWhenTheTaskbarIsAnnouncedAgain(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	icon := NewNotifyIcon(Options{})
+	done := make(chan error, 1)
+	go func() { done <- icon.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	added := func() bool {
+		answer := make(chan bool, 1)
+		icon.enqueue(func() { answer <- icon.added })
+		select {
+		case state := <-answer:
+			return state
+		case <-time.After(5 * time.Second):
+			t.Fatal("the icon does not react")
+			return false
+		}
+	}
+	icon.SetIcon(picture(t, 9))
+	if !added() {
+		t.Skip("there is no taskbar here")
+	}
+	icon.post(icon.taskbarCreated)
+	if !added() {
+		t.Fatal("the icon no longer updates")
+	}
+}
